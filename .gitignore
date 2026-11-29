@@ -47,3 +47,6 @@ lib/Chromaprint/*.exe
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Documentações de desenvolvimento
+analise-integracao.md
