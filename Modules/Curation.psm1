@@ -144,4 +144,341 @@ function Clear-CrivoCuration {
     return $true
 }
 
-Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration
+# --- Consultas puras (FEAT 2) -------------------------------------------------------------
+# Leem a curadoria já carregada (Get-CrivoCuration) e não gravam nada. Tudo o que não depende dos
+# filtros (linhas da tabela, texto de busca, URL, capa e ordem) é montado uma vez por curadoria;
+# a cada tecla as consultas só percorrem listas prontas.
+
+$script:CurationIndexSource = $null
+$script:CurationIndex = $null
+$script:CurationSearchCompare = [Globalization.CultureInfo]::InvariantCulture.CompareInfo
+$script:CurationSearchOptions = [Globalization.CompareOptions]::IgnoreCase -bor [Globalization.CompareOptions]::IgnoreNonSpace
+$script:CurationKeySeparator = [string][char]1
+
+function Get-CurationItems {
+    # Lista vazia, um item ou vários: sempre devolve um array.
+    param($Curation, [Parameter(Mandatory)][string]$Name)
+    if ($null -eq $Curation) { return ,@() }
+    $value = $null
+    if ($Curation -is [Collections.IDictionary]) { if ($Curation.Contains($Name)) { $value = $Curation[$Name] } }
+    elseif ($Curation.PSObject.Properties[$Name]) { $value = $Curation.$Name }
+    if ($null -eq $value) { return ,@() }
+    return ,@($value)
+}
+
+function Get-CurationField {
+    param($Record, [Parameter(Mandatory)][string]$Name)
+    if ($null -eq $Record) { return $null }
+    if ($Record -is [Collections.IDictionary]) { if ($Record.Contains($Name)) { return $Record[$Name] }; return $null }
+    if ($Record.PSObject.Properties[$Name]) { return $Record.$Name }
+    return $null
+}
+
+function Test-CurationCanonicalUrl {
+    # Verdadeiro só para uma URL de faixa já normalizada (mesmas regras de ConvertTo-NormalizedSoundCloudUrl).
+    # O formato canônico mais comum é conferido direto; qualquer outro passa pela normalização completa.
+    param([string]$Url)
+    if ($Url -cmatch '^https://soundcloud\.com/([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)$') {
+        return -not ($script:SoundCloudReservedRoots -ccontains $Matches[1] -or $script:SoundCloudReservedSubpaths -ccontains $Matches[2])
+    }
+    $normalized = ConvertTo-NormalizedSoundCloudUrl -Url $Url
+    return ($null -ne $normalized -and $normalized -ceq $Url)
+}
+
+function Get-CurationTrackUrl {
+    # Só a URL normalizada de faixa (fontes.url). urlRecusada nunca é usada nem exibida.
+    param($Track)
+    foreach ($fonte in @(Get-CurationField $Track 'fontes')) {
+        if ($null -eq $fonte) { continue }
+        $url = [string](Get-CurationField $fonte 'url')
+        if ([string]::IsNullOrWhiteSpace($url)) { continue }
+        if (Test-CurationCanonicalUrl -Url $url) { return $url }
+    }
+    return $null
+}
+
+function Get-CurationSafeCoverUrl {
+    # A capa só é exibida a partir de um endereço https:// absoluto, sem usuário nem senha na URL.
+    # Caminho de rede (UNC), file:, http: e endereço relativo viram "sem capa": exibir uma linha nunca
+    # pode fazer o Windows abrir uma conexão de arquivos (SMB) com outro computador.
+    param([AllowNull()]$Value)
+    $text = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    $uri = $null
+    if (-not [Uri]::TryCreate($text.Trim(), [UriKind]::Absolute, [ref]$uri)) { return $null }
+    if ($uri.Scheme -cne 'https' -or $uri.IsFile -or $uri.IsUnc -or [string]::IsNullOrEmpty($uri.Host) -or -not [string]::IsNullOrEmpty($uri.UserInfo)) { return $null }
+    return $uri.AbsoluteUri
+}
+
+function Get-CurationIndex {
+    param([Parameter(Mandatory)]$Curation)
+    if ($null -ne $script:CurationIndex -and [object]::ReferenceEquals($script:CurationIndexSource, $Curation)) { return $script:CurationIndex }
+    # Os campos são lidos direto (dicionário em memória ou objeto lido do JSON). O modo estrito fica
+    # desligado só neste escopo: campo ausente vira $null, sem uma chamada de função por campo.
+    Set-StrictMode -Off
+    $ordinal = [StringComparer]::Ordinal
+    $researches = [Collections.Generic.Dictionary[string,object]]::new($ordinal)
+    $researchNames = [Collections.Generic.Dictionary[string,string]]::new($ordinal)
+    $archivedResearches = [Collections.Generic.HashSet[string]]::new($ordinal)
+    foreach ($research in (Get-CurationItems $Curation 'pesquisas')) {
+        if ($null -eq $research) { continue }
+        $researchId = [string]$research.id
+        $researches[$researchId] = $research; $researchNames[$researchId] = [string]$research.nome
+        if ([bool]$research.arquivada) { [void]$archivedResearches.Add($researchId) }
+    }
+    $categoryNames = [Collections.Generic.Dictionary[string,string]]::new($ordinal)
+    foreach ($category in (Get-CurationItems $Curation 'categorias')) { if ($null -ne $category) { $categoryNames[[string]$category.id] = [string]$category.nome } }
+    # Dados de exibição de cada faixa, calculados uma vez: texto de busca, URL de faixa e capa segura.
+    $tracks = [Collections.Generic.Dictionary[string,object]]::new($ordinal)
+    $trackOrder = [Collections.Generic.List[string]]::new()
+    $canonicalPattern = '^https://soundcloud\.com/([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)$'
+    foreach ($track in (Get-CurationItems $Curation 'faixas')) {
+        if ($null -eq $track) { continue }
+        $trackId = [string]$track.id
+        $url = $null
+        foreach ($fonte in @($track.fontes)) {
+            if ($null -eq $fonte) { continue }
+            $candidate = [string]$fonte.url
+            if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+            if ($candidate -cmatch $canonicalPattern) { if (-not ($script:SoundCloudReservedRoots -ccontains $Matches[1] -or $script:SoundCloudReservedSubpaths -ccontains $Matches[2])) { $url = $candidate; break } }
+            elseif (Test-CurationCanonicalUrl -Url $candidate) { $url = $candidate; break }
+        }
+        # Mesma regra de Get-CurationSafeCoverUrl, sem uma chamada de função por faixa.
+        $cover = $null; $coverText = [string]$track.capa; $coverUri = $null
+        if (-not [string]::IsNullOrWhiteSpace($coverText) -and [Uri]::TryCreate($coverText.Trim(), [UriKind]::Absolute, [ref]$coverUri) -and $coverUri.Scheme -ceq 'https' -and -not $coverUri.IsFile -and -not $coverUri.IsUnc -and -not [string]::IsNullOrEmpty($coverUri.Host) -and [string]::IsNullOrEmpty($coverUri.UserInfo)) { $cover = $coverUri.AbsoluteUri }
+        $hasConflicts = $false
+        foreach ($conflict in @($track.conflitos)) { if ($null -ne $conflict) { $hasConflicts = $true; break } }
+        $title = [string]$track.titulo; $artist = [string]$track.artista
+        if (-not $tracks.ContainsKey($trackId)) { $trackOrder.Add($trackId) }
+        $tracks[$trackId] = [pscustomobject]@{ Id = $trackId; Titulo = $title; Artista = $artist; SearchText = "$title $artist"; Capa = $cover; Url = $url; Provisoria = [bool]$track.provisoria; HasConflicts = $hasConflicts }
+    }
+    # Decisões por pesquisa e por faixa; classificações (só de categorias existentes) por "pesquisa|faixa".
+    $decisionsByResearch = [Collections.Generic.Dictionary[string,object]]::new($ordinal)
+    $decisionsByTrack = [Collections.Generic.Dictionary[string,object]]::new($ordinal)
+    foreach ($decision in (Get-CurationItems $Curation 'decisoes')) {
+        if ($null -eq $decision) { continue }
+        $entry = [pscustomobject]@{ ResearchId = [string]$decision.pesquisaId; TrackId = [string]$decision.faixaId; Approved = [bool]$decision.aprovada; InConflict = [bool]$decision.emConflito; DecidedAt = [string]$decision.atualizadoEm }
+        if (-not $decisionsByResearch.ContainsKey($entry.ResearchId)) { $decisionsByResearch[$entry.ResearchId] = [Collections.Generic.List[object]]::new() }
+        if (-not $decisionsByTrack.ContainsKey($entry.TrackId)) { $decisionsByTrack[$entry.TrackId] = [Collections.Generic.List[object]]::new() }
+        $decisionsByResearch[$entry.ResearchId].Add($entry); $decisionsByTrack[$entry.TrackId].Add($entry)
+    }
+    $categoriesByResearchTrack = [Collections.Generic.Dictionary[string,object]]::new($ordinal)
+    foreach ($link in (Get-CurationItems $Curation 'classificacoes')) {
+        if ($null -eq $link) { continue }
+        $categoryId = [string]$link.categoriaId
+        if (-not $categoryNames.ContainsKey($categoryId)) { continue }
+        $key = [string]$link.pesquisaId + '|' + [string]$link.faixaId
+        if (-not $categoriesByResearchTrack.ContainsKey($key)) { $categoriesByResearchTrack[$key] = [Collections.Generic.HashSet[string]]::new($ordinal) }
+        [void]$categoriesByResearchTrack[$key].Add($categoryId)
+    }
+    $script:CurationIndex = [pscustomobject]@{
+        Researches = $researches; ResearchNames = $researchNames; ArchivedResearches = $archivedResearches; CategoryNames = $categoryNames; Tracks = $tracks; TrackOrder = $trackOrder
+        DecisionsByResearch = $decisionsByResearch; DecisionsByTrack = $decisionsByTrack; CategoriesByResearchTrack = $categoriesByResearchTrack
+        ResearchViews = ([Collections.Generic.Dictionary[string,object]]::new($ordinal)); AllViews = @{}
+    }
+    $script:CurationIndexSource = $Curation
+    return $script:CurationIndex
+}
+
+function ConvertTo-CurationViewEntries {
+    # Monta as linhas da tabela de uma lista já ordenada, num único laço (sem uma chamada de função por linha).
+    param($Index, [object[]]$Items)
+    $entries = [object[]]::new($Items.Length)
+    $names = [Collections.Generic.List[string]]::new()
+    $nameComparer = [StringComparer]::CurrentCultureIgnoreCase
+    for ($i = 0; $i -lt $Items.Length; $i++) {
+        $item = $Items[$i]; $info = $Index.Tracks[$item.TrackId]
+        $categories = ''
+        if ($null -ne $item.Assigned -and $item.Assigned.Count -gt 0) {
+            $names.Clear(); foreach ($categoryId in $item.Assigned) { $names.Add($Index.CategoryNames[$categoryId]) }
+            $names.Sort($nameComparer); $categories = $names -join ' • '
+        }
+        $conflict = $item.InConflict -or $info.HasConflicts
+        $row = [pscustomobject]@{
+            FaixaId = $info.Id
+            Titulo = $info.Titulo
+            Artista = $info.Artista
+            Capa = $info.Capa
+            Categorias = $categories
+            Provisoria = $info.Provisoria
+            ProvisoriaTexto = $(if ($info.Provisoria) { 'PROVISÓRIA' } else { '' })
+            EmConflito = $conflict
+            ConflitoTexto = $(if ($conflict) { 'EM CONFLITO' } else { '' })
+            Decisao = $item.Text
+            DecisaoEm = $item.DecidedAt
+            Url = $info.Url
+            Aquisicao = ''
+        }
+        $entries[$i] = [pscustomobject]@{ Row = $row; Tab = $item.Tab; CategorySets = $item.Sets; SearchText = $info.SearchText }
+    }
+    return ,$entries
+}
+
+function ConvertTo-CurationLatestOrder {
+    # Decisão mais recente primeiro; empate pelo id da faixa; sem data no fim. Sempre comparação ordinal.
+    # As chaves "data, faixa, posição" são ordenadas em ordem crescente e a lista é lida de trás para a
+    # frente; cada grupo com a mesma data volta à ordem crescente de faixa. Assim nada é invertido caractere a caractere.
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items)
+    $count = $Items.Length
+    $separator = $script:CurationKeySeparator
+    $keys = [string[]]::new($count)
+    for ($i = 0; $i -lt $count; $i++) {
+        $date = [string]$Items[$i].DecidedAt
+        $keys[$i] = '{0}{1}{2}{3}{2}{4:D9}' -f $(if ($date) { '1' } else { '0' }), $date, $separator, [string]$Items[$i].TrackId, $i
+    }
+    [Array]::Sort($keys, [StringComparer]::Ordinal)
+    [Array]::Reverse($keys)
+    $ordered = [object[]]::new($count)
+    $start = 0
+    while ($start -lt $count) {
+        $group = $keys[$start].Substring(0, $keys[$start].IndexOf($separator) + 1)
+        $end = $start
+        while ($end + 1 -lt $count -and $keys[$end + 1].StartsWith($group, [StringComparison]::Ordinal)) { $end++ }
+        for ($k = 0; $k -le $end - $start; $k++) { $key = $keys[$end - $k]; $ordered[$start + $k] = $Items[[int]$key.Substring($key.Length - 9)] }
+        $start = $end + 1
+    }
+    return ,$ordered
+}
+
+function Get-CurationResearchView {
+    # Linhas prontas de uma pesquisa, na ordem da decisão mais recente. Montadas na primeira consulta.
+    param($Index, [string]$ResearchId)
+    if ($Index.ResearchViews.ContainsKey($ResearchId)) { return ,$Index.ResearchViews[$ResearchId] }
+    $selected = [Collections.Generic.List[object]]::new()
+    if ($Index.DecisionsByResearch.ContainsKey($ResearchId)) {
+        foreach ($decision in $Index.DecisionsByResearch[$ResearchId]) {
+            if (-not $Index.Tracks.ContainsKey($decision.TrackId)) { continue }
+            $assigned = $null; $key = $ResearchId + '|' + $decision.TrackId
+            if ($Index.CategoriesByResearchTrack.ContainsKey($key)) { $assigned = $Index.CategoriesByResearchTrack[$key] }
+            $text = if ($decision.Approved) { 'Aprovada' } else { 'Rejeitada' }
+            $tab = if (-not $decision.Approved) { 'Rejeitadas' } elseif ($null -eq $assigned) { 'Pendentes' } else { 'Aprovadas' }
+            $selected.Add([pscustomobject]@{ TrackId = $decision.TrackId; DecidedAt = $decision.DecidedAt; Text = $text; InConflict = $decision.InConflict; Tab = $tab; Assigned = $assigned; Sets = @(,$assigned) })
+        }
+    }
+    $view = ConvertTo-CurationViewEntries -Index $Index -Items (ConvertTo-CurationLatestOrder -Items $selected.ToArray())
+    $Index.ResearchViews[$ResearchId] = $view
+    return ,$view
+}
+
+function Get-CurationAllView {
+    # Todas as músicas com decisão em alguma pesquisa visível. Pesquisas arquivadas só contam (decisão,
+    # categorias e ordem) com -IncludeArchived; sem decisão visível, a faixa não aparece.
+    param($Index, [bool]$IncludeArchived)
+    if ($Index.AllViews.ContainsKey($IncludeArchived)) { return ,$Index.AllViews[$IncludeArchived] }
+    $selected = [Collections.Generic.List[object]]::new()
+    foreach ($trackId in $Index.TrackOrder) {
+        if (-not $Index.DecisionsByTrack.ContainsKey($trackId)) { continue }
+        $latest = $null; $parts = [Collections.Generic.List[string]]::new(); $inConflict = $false
+        $sets = [Collections.Generic.List[object]]::new()
+        $union = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($decision in $Index.DecisionsByTrack[$trackId]) {
+            if (-not $Index.Researches.ContainsKey($decision.ResearchId)) { continue }
+            if (-not $IncludeArchived -and $Index.ArchivedResearches.Contains($decision.ResearchId)) { continue }
+            $parts.Add(('{0}: {1}' -f $Index.ResearchNames[$decision.ResearchId], $(if ($decision.Approved) { 'aprovada' } else { 'rejeitada' })))
+            if ($decision.InConflict) { $inConflict = $true }
+            if ($null -eq $latest -or [string]::CompareOrdinal($decision.DecidedAt, $latest.DecidedAt) -gt 0) { $latest = $decision }
+            $key = $decision.ResearchId + '|' + $trackId
+            if ($Index.CategoriesByResearchTrack.ContainsKey($key)) { $set = $Index.CategoriesByResearchTrack[$key]; $sets.Add($set); $union.UnionWith($set) }
+        }
+        if ($null -eq $latest) { continue }
+        $parts.Sort([StringComparer]::CurrentCultureIgnoreCase)
+        $selected.Add([pscustomobject]@{ TrackId = $trackId; DecidedAt = $latest.DecidedAt; Text = ($parts -join ' • '); InConflict = $inConflict; Tab = 'Todas'; Assigned = $union; Sets = $sets.ToArray() })
+    }
+    $view = ConvertTo-CurationViewEntries -Index $Index -Items (ConvertTo-CurationLatestOrder -Items $selected.ToArray())
+    $Index.AllViews[$IncludeArchived] = $view
+    return ,$view
+}
+
+function Select-CurationViewRows {
+    # Filtro a cada tecla: só percorre as linhas prontas. Com categorias marcadas, a faixa precisa ter
+    # todas elas numa mesma pesquisa.
+    param([object[]]$View, [string]$Tab, [string[]]$CategoryIds, [string]$Search)
+    $wanted = @($CategoryIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $needle = if ([string]::IsNullOrWhiteSpace($Search)) { '' } else { $Search.Trim() }
+    $compare = $script:CurationSearchCompare; $options = $script:CurationSearchOptions
+    $rows = [Collections.Generic.List[object]]::new()
+    foreach ($entry in $View) {
+        if ($Tab -and $entry.Tab -ne $Tab -and -not ($Tab -eq 'Aprovadas' -and $entry.Tab -eq 'Pendentes')) { continue }
+        if ($wanted.Count) {
+            $match = $false
+            foreach ($set in $entry.CategorySets) {
+                if ($null -eq $set) { continue }
+                $all = $true; foreach ($categoryId in $wanted) { if (-not $set.Contains($categoryId)) { $all = $false; break } }
+                if ($all) { $match = $true; break }
+            }
+            if (-not $match) { continue }
+        }
+        if ($needle -and $compare.IndexOf($entry.SearchText, $needle, $options) -lt 0) { continue }
+        $rows.Add($entry.Row)
+    }
+    return ,$rows.ToArray()
+}
+
+function Get-CurationResearchSummary {
+    # Por pesquisa: aprovadas, rejeitadas e pendentes de classificação (aprovadas sem nenhuma
+    # categoria naquela pesquisa). Arquivadas só com -IncludeArchived, sempre depois das ativas.
+    param([Parameter(Mandatory)][AllowNull()]$Curation, [switch]$IncludeArchived)
+    if ($null -eq $Curation) { return ,@() }
+    $index = Get-CurationIndex -Curation $Curation
+    $rows = [Collections.Generic.List[object]]::new()
+    foreach ($research in (Get-CurationItems $Curation 'pesquisas')) {
+        $archived = [bool](Get-CurationField $research 'arquivada')
+        if ($archived -and -not $IncludeArchived) { continue }
+        $researchId = [string](Get-CurationField $research 'id')
+        $approved = 0; $rejected = 0; $pending = 0
+        if ($index.DecisionsByResearch.ContainsKey($researchId)) {
+            foreach ($decision in $index.DecisionsByResearch[$researchId]) {
+                if (-not $decision.Approved) { $rejected++; continue }
+                $approved++
+                if (-not $index.CategoriesByResearchTrack.ContainsKey(('{0}|{1}' -f $researchId, $decision.TrackId))) { $pending++ }
+            }
+        }
+        $name = [string](Get-CurationField $research 'nome')
+        $rows.Add([pscustomobject]@{ Id = $researchId; Nome = $name; NomeExibido = $(if ($archived) { "$name (arquivada)" } else { $name }); Arquivada = $archived; Aprovadas = $approved; Rejeitadas = $rejected; Pendentes = $pending })
+    }
+    $sorted = @($rows | Sort-Object -Property @{ Expression = { $_.Arquivada } }, @{ Expression = { $_.Nome } })
+    return ,$sorted
+}
+
+function Get-CurationResearchTracks {
+    # Faixas de uma pesquisa numa aba. Com -CategoryIds, a faixa precisa ter todas as categorias
+    # marcadas naquela pesquisa. Ordem: decisão mais recente primeiro (comparação ordinal).
+    param(
+        [Parameter(Mandatory)][AllowNull()]$Curation,
+        [Parameter(Mandatory)][string]$ResearchId,
+        [ValidateSet('Aprovadas','Rejeitadas','Pendentes')][string]$Tab = 'Aprovadas',
+        [string[]]$CategoryIds = @(),
+        [string]$Search = ''
+    )
+    if ($null -eq $Curation) { return ,@() }
+    $index = Get-CurationIndex -Curation $Curation
+    $view = Get-CurationResearchView -Index $index -ResearchId $ResearchId
+    return ,(Select-CurationViewRows -View $view -Tab $Tab -CategoryIds $CategoryIds -Search $Search)
+}
+
+function Get-CurationAllTracks {
+    # Todas as músicas com decisão numa pesquisa visível, com a decisão de cada uma. Com -CategoryIds,
+    # a faixa precisa ter todas as categorias marcadas numa mesma pesquisa visível.
+    param(
+        [Parameter(Mandatory)][AllowNull()]$Curation,
+        [string[]]$CategoryIds = @(),
+        [string]$Search = '',
+        [switch]$IncludeArchived
+    )
+    if ($null -eq $Curation) { return ,@() }
+    $index = Get-CurationIndex -Curation $Curation
+    $view = Get-CurationAllView -Index $index -IncludeArchived ([bool]$IncludeArchived)
+    return ,(Select-CurationViewRows -View $view -Tab '' -CategoryIds $CategoryIds -Search $Search)
+}
+
+function Get-CurationCategoryList {
+    # Categorias para o filtro, em ordem alfabética.
+    param([Parameter(Mandatory)][AllowNull()]$Curation)
+    if ($null -eq $Curation) { return ,@() }
+    $rows = [Collections.Generic.List[object]]::new()
+    foreach ($category in (Get-CurationItems $Curation 'categorias')) { $rows.Add([pscustomobject]@{ Id = [string](Get-CurationField $category 'id'); Nome = [string](Get-CurationField $category 'nome') }) }
+    $sorted = @($rows | Sort-Object -Property Nome)
+    return ,$sorted
+}
+
+Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration, Get-CurationResearchSummary, Get-CurationResearchTracks, Get-CurationAllTracks, Get-CurationCategoryList, Get-CurationTrackUrl, Get-CurationSafeCoverUrl
