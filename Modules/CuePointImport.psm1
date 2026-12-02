@@ -62,7 +62,8 @@ function Find-CuePointBackup {
 function Read-CuePointBackup {
     # Lê em UTF-8 e valida formato, versão, as 7 tabelas, ids únicos e referências obrigatórias.
     param([Parameter(Mandatory)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "O backup do CuePoint não foi encontrado: $Path" }
+    # Só o nome do arquivo: o caminho completo traria o nome do usuário do Windows.
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw ('O backup do CuePoint não foi encontrado: {0}' -f [IO.Path]::GetFileName($Path)) }
     $bytes = [IO.File]::ReadAllBytes($Path)
     try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) }
     catch { throw 'O arquivo não está em UTF-8 e não parece um backup do CuePoint.' }
@@ -132,7 +133,7 @@ function ConvertTo-CrivoCuration {
     $ordinal = [StringComparer]::Ordinal
     $userId = [string]$Backup['user_id']
     $entities = $Backup['data']['entities']
-    $stats = [ordered]@{ Excluidos = 0; OutroUsuario = 0; Mescladas = 0; CiclosMesclagem = 0; ReferenciasDescartadas = 0; DecisoesDuplicadas = 0 }
+    $stats = [ordered]@{ Excluidos = 0; OutroUsuario = 0; Mescladas = 0; CiclosMesclagem = 0; ReferenciasDescartadas = 0; DecisoesDuplicadas = 0; UrlsRecusadas = 0 }
 
     foreach ($type in $script:CuePointEntityTypes) {
         foreach ($record in $entities[$type]) { if ($null -ne $record['deleted_at']) { $stats.Excluidos++ } }
@@ -194,10 +195,11 @@ function ConvertTo-CrivoCuration {
         if ($decisionByKey.ContainsKey($key)) {
             $stats.DecisoesDuplicadas++
             $previous = $decisionByKey[$key]
-            $divergent = $previous.aprovada -ne $item.aprovada
+            # O conflito de qualquer uma das duas (valores diferentes ou _c divergente) é mantido.
+            $inConflict = $inConflict -or $previous.emConflito -or ($previous.aprovada -ne $item.aprovada)
             $newer = $ordinal.Compare([string]$item.atualizadoEm, [string]$previous.atualizadoEm)
             if ($newer -lt 0 -or ($newer -eq 0 -and $ordinal.Compare($item.id, $previous.id) -lt 0)) { $item = $previous }
-            if ($divergent -or $previous.emConflito) { $item.emConflito = $true }
+            if ($inConflict) { $item.emConflito = $true }
             $decisionByKey[$key] = $item
         } else {
             $decisionByKey[$key] = $item
@@ -276,10 +278,13 @@ function ConvertTo-CrivoCuration {
         $rawUrl = [string]$track['soundcloud_url']
         $platformId = $null
         if ($urn -is [string] -and $urn -match '^soundcloud:tracks:(\d+)$') { $platformId = $Matches[1] } else { $urn = $null }
+        # Só a URL normalizada de faixa serve para baixar. Uma URL recusada (set, likes, outro
+        # domínio) fica em urlRecusada, apenas como registro, e nunca vira url.
         $url = ConvertTo-NormalizedSoundCloudUrl -Url $rawUrl
-        if ($null -eq $url -and -not [string]::IsNullOrWhiteSpace($rawUrl)) { $url = $rawUrl }
+        $rejectedUrl = $null
+        if ($null -eq $url -and -not [string]::IsNullOrWhiteSpace($rawUrl)) { $rejectedUrl = $rawUrl; $stats.UrlsRecusadas++ }
         $fontes = @()
-        if ($null -ne $urn -or $null -ne $url) { $fontes = @([ordered]@{ plataforma = 'soundcloud'; id = $platformId; urn = $urn; url = $url }) }
+        if ($null -ne $urn -or $null -ne $url -or $null -ne $rejectedUrl) { $fontes = @([ordered]@{ plataforma = 'soundcloud'; id = $platformId; urn = $urn; url = $url; urlRecusada = $rejectedUrl }) }
         $merged = @()
         if ($mergedInto.ContainsKey($trackId)) { $list = $mergedInto[$trackId]; $list.Sort($ordinal); $merged = $list.ToArray() }
         $conflicts = @()

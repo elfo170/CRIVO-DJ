@@ -117,9 +117,16 @@ function ConvertTo-CurationJson {
 }
 
 function Get-CrivoCuration {
+    # Sem curadoria importada devolve $null; um arquivo ilegível gera erro, para não ser
+    # confundido com "nada importado".
     $path = Get-CrivoCurationPath
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
-    return Read-JsonFile -Path $path
+    $curation = $null
+    try { $curation = [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false, $true)) | ConvertFrom-Json } catch { $curation = $null }
+    if ($null -eq $curation -or $curation -isnot [pscustomobject] -or $null -eq $curation.PSObject.Properties['versao']) {
+        throw 'A curadoria importada está ilegível ou corrompida. Importe o backup do CuePoint de novo.'
+    }
+    return $curation
 }
 
 function Save-CrivoCuration {
