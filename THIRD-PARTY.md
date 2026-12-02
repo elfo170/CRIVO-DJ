@@ -10,5 +10,6 @@
 - **SQLCipher / sqlcipher3-wheels 0.5.7** — abertura do `master.db` criptografado, distribuído dentro do helper de integração direta; consulte as licenças incluídas pelos respectivos projetos.
 - **SQLAlchemy 2.1.3** — camada transacional usada pelo helper do Rekordbox — licença MIT.
 - **python-prodj-link / pdblib** — leitura tolerante da Device Library (`EXPORT.PDB`) usada exclusivamente para diagnóstico e recuperação em cópia. Projeto: https://github.com/flesniak/python-prodj-link — licença Apache-2.0; código e licença preservados em `Tools/UsbRecoverySrc`.
+- **CuePoint — especificação compartilhada (`spec/`)** — o namespace UUIDv5 (`6f2b8f5e-3c1a-4d7e-9a43-2f6c1b9e0d57`) usado em `Modules/Curation.psm1` e os vetores de ids de `spec/vectors/ids.json`, embutidos em `Tests/TestCurationImport.ps1`, vêm do projeto CuePoint e são usados com permissão do autor. O CRIVO DJ só lê o backup `cuepoint-backup` v1; nada é gravado no CuePoint.
 
 O CRIVO DJ não envia o arquivo de áudio. Quando o AcoustID é usado, o `fpcalc` gera localmente uma impressão digital compacta.

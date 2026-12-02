@@ -1,0 +1,32 @@
+{
+  "format": "cuepoint-backup",
+  "version": 1,
+  "schema_version": 1,
+  "created_at": "2026-01-03T00:00:00.000Z",
+  "device_id": "aaaaaaaa-0000-4000-8000-00000000000a",
+  "user_id": "00000000-0000-4000-8000-000000000001",
+  "counts": {"track": 1, "research": 1, "decision": 1, "category": 0, "track_category": 0, "playlist": 0, "playlist_track": 0},
+  "data": {
+    "entities": {
+      "track": [
+        {"id": "fd8695b4-1578-50e8-906e-e319474d89be", "created_at": "2026-01-01T00:00:00.000Z", "updated_at": "2026-01-01T00:00:00.000Z", "_v": {}, "soundcloud_urn": "soundcloud:tracks:1001", "soundcloud_url": null, "title": "Faixa Um", "artist": "", "artwork_url": null, "metadata_source": "dom", "merged_into": null, "deleted_at": null}
+      ],
+      "research": [
+        {"id": "20000000-0000-4000-8000-000000000001", "created_at": "2026-01-01T00:00:00.000Z", "updated_at": "2026-01-01T00:00:00.000Z", "_v": {}, "user_id": "00000000-0000-4000-8000-000000000001", "name": "Pesquisa Sintética A", "description": "", "archived": false, "deleted_at": null}
+      ],
+      "decision": [
+        {"id": "46a8ea4d-45e9-5423-aecb-75f93e61fc54", "created_at": "2026-01-01T00:00:00.000Z", "updated_at": "2026-01-01T00:00:00.000Z", "_v": {}, "user_id": "00000000-0000-4000-8000-000000000001", "track_id": "10000000-0000-4000-8000-0000000000ff", "research_id": "20000000-0000-4000-8000-000000000001", "decision": true, "device_source": "chrome", "deleted_at": null}
+      ],
+      "category": [],
+      "track_category": [],
+      "playlist": [],
+      "playlist_track": []
+    },
+    "ops": [],
+    "users": [],
+    "devices": [],
+    "conflicts": [],
+    "settings": {}
+  },
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+}
