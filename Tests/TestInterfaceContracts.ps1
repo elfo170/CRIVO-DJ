@@ -55,7 +55,7 @@ if(-not$source.Contains('terminou, mas nem tudo foi conclu')){throw 'A organizac
 # A aba PESQUISAS vem logo depois do KIT DE FERRAMENTAS USB, sem mudar o índice das abas existentes.
 $mainHeaders=@([regex]::Matches($xamlSource,'<TabItem Header="([^"]+)"') | ForEach-Object {$_.Groups[1].Value} | Where-Object {$_ -in @('BAIXAR','ORGANIZAR','AUDITORIA','KIT DE FERRAMENTAS USB','PESQUISAS')})
 if(($mainHeaders -join '|') -ne 'BAIXAR|ORGANIZAR|AUDITORIA|KIT DE FERRAMENTAS USB|PESQUISAS'){throw "Ordem das abas principais inválida: $($mainHeaders -join '|')"}
-foreach($curationContract in @('Show-CrivoConfirm -Message "Esquecer a curadoria importada?','function Show-CurationLoadWarning','ConvertTo-NormalizedSoundCloudUrl -Url $url')){
+foreach($curationContract in @('Show-CrivoConfirm -Message "Esquecer a curadoria importada?','function Show-CurationLoadWarning','ConvertTo-NormalizedSoundCloudUrl -Url $url',"-SecondaryText 'ESCOLHER OUTRO' -TertiaryText 'CANCELAR' -ReturnChoice",'$script:CurationSearchTimer.Interval=[TimeSpan]::FromMilliseconds(300)')){
     if(-not$source.Contains($curationContract)){throw "Contrato da aba Pesquisas ausente: $curationContract"}
 }
 if($source -match 'urlRecusada'){throw 'A interface não pode exibir nem usar a URL recusada na importação.'}
