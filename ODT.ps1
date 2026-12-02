@@ -2128,6 +2128,6 @@ if($MarketingScreenshots){
     $StatusText.Text='KIT USB • COMPATIBILIDADE CONFERIDA • CDJ-2000NXS2'
     Save-MarketingScreenshot '07-kit-usb-compatibilidade.png'
 
-    $window.Close();$return
+    $window.Close();return
 }
 $window.ShowDialog() | Out-Null
