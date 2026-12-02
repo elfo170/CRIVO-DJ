@@ -177,6 +177,7 @@ $script:CustomPlaylistName = 'CRIVO DJ — Organizado'
 $script:Curation = $null
 $script:CurationLoadError = $null
 $script:CurationLoadWarningShown = $false
+$script:CurationSearchTimer = $null
 
 [xml]$xaml = Get-Content -LiteralPath (Join-Path $AppRoot 'UI\MainWindow.xaml') -Raw -Encoding UTF8
 $reader = New-Object System.Xml.XmlNodeReader $xaml
@@ -233,7 +234,11 @@ function Show-CrivoDialog {
         [string]$Title = 'CRIVO DJ',
         [string]$PrimaryText = 'OK',
         [string]$SecondaryText = '',
-        [switch]$Question
+        [switch]$Question,
+        # Terceiro botão opcional (por exemplo CANCELAR). Com -ReturnChoice, devolve qual botão foi usado:
+        # 'primary', 'secondary', 'tertiary' ou 'cancel'; sem ele, o retorno continua verdadeiro/falso.
+        [string]$TertiaryText = '',
+        [switch]$ReturnChoice
     )
     $dialog=New-Object Windows.Window
     $dialog.Title="CRIVO DJ — $Title";$dialog.Width=520;$dialog.SizeToContent='Height';$dialog.MaxHeight=720
@@ -252,11 +257,14 @@ function Show-CrivoDialog {
     $messageText=New-Object Windows.Controls.TextBlock;$messageText.Text=$Message;$messageText.TextWrapping='Wrap';$messageText.FontSize=13;$messageText.LineHeight=20;$messageText.Foreground=[Windows.Media.BrushConverter]::new().ConvertFromString('#171613');$content.Child=$messageText
     [Windows.Controls.Grid]::SetRow($content,1);$layout.Children.Add($content)|Out-Null
     $footer=New-Object Windows.Controls.StackPanel;$footer.Orientation='Horizontal';$footer.HorizontalAlignment='Right';$footer.Margin='12,10,12,12'
-    if($SecondaryText){$secondary=New-Object Windows.Controls.Button;$secondary.Content=$SecondaryText;$secondary.MinWidth=112;$secondary.Height=36;$secondary.Margin='0,0,8,0';$secondary.Background=[Windows.Media.BrushConverter]::new().ConvertFromString('#C5C1B8');$secondary.Foreground=[Windows.Media.BrushConverter]::new().ConvertFromString('#171613');$secondary.BorderBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#6F6A62');$secondary.Add_Click({$dialog.DialogResult=$false;$dialog.Close()});$footer.Children.Add($secondary)|Out-Null}
-    $primary=New-Object Windows.Controls.Button;$primary.Content=$PrimaryText;$primary.MinWidth=112;$primary.Height=36;$primary.Background=[Windows.Media.BrushConverter]::new().ConvertFromString('#171613');$primary.Foreground=[Windows.Media.BrushConverter]::new().ConvertFromString('#F2F0EA');$primary.BorderBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#24221F');$primary.FontWeight='Bold';$primary.Add_Click({$dialog.DialogResult=$true;$dialog.Close()});$footer.Children.Add($primary)|Out-Null
+    $dialog.Tag='cancel'
+    if($TertiaryText){$tertiary=New-Object Windows.Controls.Button;$tertiary.Content=$TertiaryText;$tertiary.MinWidth=112;$tertiary.Height=36;$tertiary.Margin='0,0,8,0';$tertiary.IsCancel=$true;$tertiary.Background=[Windows.Media.BrushConverter]::new().ConvertFromString('#C5C1B8');$tertiary.Foreground=[Windows.Media.BrushConverter]::new().ConvertFromString('#171613');$tertiary.BorderBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#6F6A62');$tertiary.Add_Click({$dialog.Tag='tertiary';$dialog.DialogResult=$false;$dialog.Close()});$footer.Children.Add($tertiary)|Out-Null}
+    if($SecondaryText){$secondary=New-Object Windows.Controls.Button;$secondary.Content=$SecondaryText;$secondary.MinWidth=112;$secondary.Height=36;$secondary.Margin='0,0,8,0';$secondary.Background=[Windows.Media.BrushConverter]::new().ConvertFromString('#C5C1B8');$secondary.Foreground=[Windows.Media.BrushConverter]::new().ConvertFromString('#171613');$secondary.BorderBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#6F6A62');$secondary.Add_Click({$dialog.Tag='secondary';$dialog.DialogResult=$false;$dialog.Close()});$footer.Children.Add($secondary)|Out-Null}
+    $primary=New-Object Windows.Controls.Button;$primary.Content=$PrimaryText;$primary.MinWidth=112;$primary.Height=36;$primary.Background=[Windows.Media.BrushConverter]::new().ConvertFromString('#171613');$primary.Foreground=[Windows.Media.BrushConverter]::new().ConvertFromString('#F2F0EA');$primary.BorderBrush=[Windows.Media.BrushConverter]::new().ConvertFromString('#24221F');$primary.FontWeight='Bold';$primary.Add_Click({$dialog.Tag='primary';$dialog.DialogResult=$true;$dialog.Close()});$footer.Children.Add($primary)|Out-Null
     [Windows.Controls.Grid]::SetRow($footer,2);$layout.Children.Add($footer)|Out-Null
     $shell.Child=$layout;$dialog.Content=$shell
     $result=$dialog.ShowDialog()
+    if($ReturnChoice){return [string]$dialog.Tag}
     return [bool]$result
 }
 
@@ -1693,6 +1701,8 @@ function Update-CurationOpenButton {
 }
 
 function Update-CurationTracksView {
+    # As linhas já vêm prontas de Curation.psm1; aqui só se filtra. Uma busca pendente é atendida agora.
+    if($null -ne $script:CurationSearchTimer){$script:CurationSearchTimer.Stop()}
     $tab=Get-CurationSelectedTab;$search=[string]$CurationSearchText.Text
     $categoryIds=[string[]]@($CurationCategoryList.SelectedItems|ForEach-Object{[string]$_.Id})
     $research=$CurationResearchGrid.SelectedItem;$rows=@()
@@ -1745,10 +1755,20 @@ function Show-CurationLoadWarning {
 }
 
 function Invoke-CurationImport {
-    param([string]$Path,[switch]$Quiet)
+    # -BackupFolders e -Choice existem para a validação: com -Choice, a resposta ao backup encontrado
+    # (Importar, Escolher ou Cancelar) é dada sem abrir o diálogo.
+    param([string]$Path,[switch]$Quiet,[string[]]$BackupFolders,[ValidateSet('','Importar','Escolher','Cancelar')][string]$Choice='')
     if([string]::IsNullOrWhiteSpace($Path)){
-        $found=$null;try{$found=Find-CuePointBackup}catch{Write-AppLog -Message 'Não foi possível procurar backups do CuePoint nas pastas configuradas.' -Level WARN}
-        if($null -ne $found -and (Show-CrivoConfirm -Message "Backup mais recente encontrado:`n$($found.Name)`nSalvo em $($found.LastWriteTime.ToString('dd/MM/yyyy HH:mm')).`n`nO CRIVO só lê o arquivo. O CuePoint e o backup não são alterados." -Title 'Importar backup do CuePoint' -ConfirmText 'IMPORTAR ESTE' -CancelText 'ESCOLHER OUTRO')){$Path=$found.FullName}
+        $found=$null;try{$found=if($BackupFolders){Find-CuePointBackup -Folders $BackupFolders}else{Find-CuePointBackup}}catch{Write-AppLog -Message 'Não foi possível procurar backups do CuePoint nas pastas configuradas.' -Level WARN}
+        if($null -ne $found){
+            if(-not$Choice){
+                $answer=Show-CrivoDialog -Message "Backup mais recente encontrado:`n$($found.Name)`nSalvo em $($found.LastWriteTime.ToString('dd/MM/yyyy HH:mm')).`n`nO CRIVO só lê o arquivo. O CuePoint e o backup não são alterados." -Title 'Importar backup do CuePoint' -PrimaryText 'IMPORTAR ESTE' -SecondaryText 'ESCOLHER OUTRO' -TertiaryText 'CANCELAR' -ReturnChoice
+                $Choice=switch($answer){'primary'{'Importar'}'secondary'{'Escolher'}default{'Cancelar'}}
+            }
+            # CANCELAR (ou fechar o diálogo) não importa nada e não abre o seletor de arquivo.
+            if($Choice -eq 'Cancelar'){return $false}
+            if($Choice -eq 'Importar'){$Path=$found.FullName}
+        }
         if([string]::IsNullOrWhiteSpace($Path)){
             $dialog=New-Object Windows.Forms.OpenFileDialog;$dialog.Title='Escolher o backup do CuePoint';$dialog.Filter='Backup do CuePoint (cuepoint-backup-*.json)|cuepoint-backup-*.json|Arquivos JSON (*.json)|*.json'
             if($null -ne $found){$dialog.InitialDirectory=$found.DirectoryName}
@@ -1834,7 +1854,11 @@ $CurationShowArchivedCheck.Add_Click({Update-CurationResearchList;Update-Context
 $CurationResearchGrid.Add_SelectionChanged({Update-CurationTracksView})
 $CurationTabCombo.Add_SelectionChanged({Update-CurationTracksView})
 $CurationCategoryList.Add_SelectionChanged({Update-CurationTracksView})
-$CurationSearchText.Add_TextChanged({Update-CurationTracksView})
+# A busca espera 300 ms depois da última tecla antes de filtrar, para a digitação não travar a janela.
+$script:CurationSearchTimer=New-Object Windows.Threading.DispatcherTimer
+$script:CurationSearchTimer.Interval=[TimeSpan]::FromMilliseconds(300)
+$script:CurationSearchTimer.Add_Tick({Update-CurationTracksView})
+$CurationSearchText.Add_TextChanged({$script:CurationSearchTimer.Stop();$script:CurationSearchTimer.Start()})
 $CurationTracksGrid.Add_SelectionChanged({Update-CurationOpenButton})
 $CurationOpenButton.Add_Click({Open-CurationTrackInBrowser})
 
@@ -2061,7 +2085,11 @@ if ($ValidateOnly) {
             $env:ODT_DATA_ROOT=$curationValidationRoot;[IO.Directory]::CreateDirectory($curationValidationRoot)|Out-Null
             $MainTabs.SelectedIndex=4;Initialize-CurationView;Update-ContextInformation
             if($CurationForgetButton.IsEnabled -or $CurationOpenButton.IsEnabled -or $CurationResearchGrid.Items.Count -or $CurationTracksGrid.Items.Count -or $StatusText.Text -ne 'PESQUISAS • IMPORTE UM BACKUP DO CUEPOINT' -or -not$CurationSummaryText.Text.StartsWith('Importe um backup do CuePoint')){throw 'O estado vazio da aba Pesquisas não foi exibido.'}
-            if(-not(Invoke-CurationImport -Path $ValidationCuePointBackup -Quiet)){throw 'A importação do backup de validação falhou.'}
+            # Backup encontrado: CANCELAR não importa nada; IMPORTAR ESTE importa o mais recente da pasta.
+            $curationBackupFolder=Join-Path $curationValidationRoot 'BackupsCuePoint';[IO.Directory]::CreateDirectory($curationBackupFolder)|Out-Null
+            Copy-Item -LiteralPath $ValidationCuePointBackup -Destination (Join-Path $curationBackupFolder 'cuepoint-backup-validacao.json')
+            if((Invoke-CurationImport -BackupFolders @($curationBackupFolder) -Choice Cancelar -Quiet) -or (Test-Path -LiteralPath (Get-CrivoCurationPath)) -or $null -ne $script:Curation -or $CurationForgetButton.IsEnabled){throw 'CANCELAR na confirmação do backup encontrado não pode importar nada.'}
+            if(-not(Invoke-CurationImport -BackupFolders @($curationBackupFolder) -Choice Importar -Quiet)){throw 'A importação do backup de validação falhou.'}
             if(-not$CurationForgetButton.IsEnabled -or -not$CurationImportButton.IsEnabled){throw 'Os botões da aba Pesquisas não acompanharam a importação.'}
             $expectedResearches=Get-CurationResearchSummary -Curation $script:Curation
             if($CurationResearchGrid.Items.Count -lt 1 -or $CurationResearchGrid.Items.Count -ne $expectedResearches.Count -or $null -eq $CurationResearchGrid.SelectedItem){throw 'A lista de pesquisas não bate com a curadoria importada.'}
@@ -2079,16 +2107,23 @@ if ($ValidateOnly) {
                 if($CurationTracksGrid.Items.Count -ne $filtered.Count){throw 'O filtro de categorias da aba Pesquisas não foi aplicado.'}
                 $CurationCategoryList.SelectedItems.Clear()
             }
-            $firstTitle=[string]@($CurationTracksGrid.Items)[0].Titulo;$CurationSearchText.Text=$firstTitle.ToUpperInvariant()
-            if($CurationTracksGrid.Items.Count -lt 1 -or @($CurationTracksGrid.Items|Where-Object{[string]$_.Titulo -eq $firstTitle}).Count -lt 1){throw 'A busca da aba Pesquisas não encontrou a música pelo título.'}
-            $CurationSearchText.Text=''
+            if(@($CurationTracksGrid.Items|Where-Object{$null -ne $_.Capa -and -not([string]$_.Capa).StartsWith('https://',[StringComparison]::Ordinal)}).Count){throw 'A capa só pode vir de um endereço https://.'}
+            # A busca espera a digitação parar (300 ms) antes de filtrar; aqui o filtro pendente é atendido na hora.
+            $countBeforeSearch=$CurationTracksGrid.Items.Count;$firstTitle=[string]@($CurationTracksGrid.Items)[0].Titulo;$CurationSearchText.Text='zz-nenhuma-musica-zz'
+            if(-not$script:CurationSearchTimer.IsEnabled -or $CurationTracksGrid.Items.Count -ne $countBeforeSearch){throw 'A busca deve esperar a digitação parar antes de filtrar.'}
+            $CurationSearchText.Text=$firstTitle.ToUpperInvariant();Update-CurationTracksView
+            if($script:CurationSearchTimer.IsEnabled -or $CurationTracksGrid.Items.Count -lt 1 -or @($CurationTracksGrid.Items|Where-Object{[string]$_.Titulo -eq $firstTitle}).Count -lt 1){throw 'A busca da aba Pesquisas não encontrou a música pelo título.'}
+            $CurationSearchText.Text='';Update-CurationTracksView
             if($CurationOpenButton.IsEnabled){throw 'ABRIR NO NAVEGADOR não pode ficar ativo sem uma música selecionada.'}
             $CurationTracksGrid.SelectedIndex=0;if($CurationOpenButton.IsEnabled -ne (-not[string]::IsNullOrWhiteSpace([string]$CurationTracksGrid.SelectedItem.Url))){throw 'ABRIR NO NAVEGADOR deve depender da URL normalizada da música.'}
             Select-ComboTag $CurationTabCombo 'Todas'
+            # Todas as músicas respeita "Mostrar arquivadas": sem elas, só faixas com decisão numa pesquisa visível.
             $curationTrackCount=@($script:Curation.faixas).Count
-            if($CurationTracksGrid.Items.Count -ne $curationTrackCount){throw "Todas as músicas mostrou $($CurationTracksGrid.Items.Count) de $curationTrackCount."}
+            $visibleTrackCount=(Get-CurationAllTracks -Curation $script:Curation).Count
+            if($visibleTrackCount -lt 1 -or $CurationTracksGrid.Items.Count -ne $visibleTrackCount){throw "Todas as músicas mostrou $($CurationTracksGrid.Items.Count) de $visibleTrackCount."}
             $CurationShowArchivedCheck.IsChecked=$true;Update-CurationResearchList
             if($CurationResearchGrid.Items.Count -ne (Get-CurationResearchSummary -Curation $script:Curation -IncludeArchived).Count){throw 'As pesquisas arquivadas não apareceram.'}
+            if($CurationTracksGrid.Items.Count -ne (Get-CurationAllTracks -Curation $script:Curation -IncludeArchived).Count -or $CurationTracksGrid.Items.Count -lt $visibleTrackCount){throw 'Todas as músicas não acompanhou "Mostrar arquivadas".'}
             $CurationShowArchivedCheck.IsChecked=$false;Update-CurationResearchList;Select-ComboTag $CurationTabCombo 'Aprovadas'
             Update-ContextInformation;$approvedTotal=0;foreach($research in $expectedResearches){$approvedTotal+=[int]$research.Aprovadas}
             if($StatusText.Text -ne "PESQUISAS • $($expectedResearches.Count) PESQUISA(S) • $approvedTotal APROVADA(S)"){throw "O rodapé da aba Pesquisas ficou errado: $($StatusText.Text)"}
