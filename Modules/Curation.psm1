@@ -389,13 +389,18 @@ function Get-CurationAllView {
     return ,$view
 }
 
+$script:CurationAcquisitionLabels = @{ nao_adquirida = 'NÃO ADQUIRIDA'; adquirida = 'ADQUIRIDA'; ausente = 'AUSENTE'; revisar = 'REVISAR' }
+
 function Select-CurationViewRows {
     # Filtro a cada tecla: só percorre as linhas prontas. Com categorias marcadas, a faixa precisa ter
-    # todas elas numa mesma pesquisa.
-    param([object[]]$View, [string]$Tab, [string[]]$CategoryIds, [string]$Search)
+    # todas elas numa mesma pesquisa. Com -Acquisition (id da faixa -> status dos vínculos), a coluna
+    # AQUISIÇÃO é preenchida; faixa fora do mapa não foi adquirida. -OnlyNotAcquired deixa só as faixas
+    # sem arquivo utilizável: não adquiridas e ausentes.
+    param([object[]]$View, [string]$Tab, [string[]]$CategoryIds, [string]$Search, $Acquisition, [switch]$OnlyNotAcquired)
     $wanted = @($CategoryIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $needle = if ([string]::IsNullOrWhiteSpace($Search)) { '' } else { $Search.Trim() }
     $compare = $script:CurationSearchCompare; $options = $script:CurationSearchOptions
+    $labels = $script:CurationAcquisitionLabels
     $rows = [Collections.Generic.List[object]]::new()
     foreach ($entry in $View) {
         if ($Tab -and $entry.Tab -ne $Tab -and -not ($Tab -eq 'Aprovadas' -and $entry.Tab -eq 'Pendentes')) { continue }
@@ -409,7 +414,14 @@ function Select-CurationViewRows {
             if (-not $match) { continue }
         }
         if ($needle -and $compare.IndexOf($entry.SearchText, $needle, $options) -lt 0) { continue }
-        $rows.Add($entry.Row)
+        $row = $entry.Row
+        if ($null -ne $Acquisition -or $OnlyNotAcquired) {
+            $status = 'nao_adquirida'
+            if ($null -ne $Acquisition -and $Acquisition.ContainsKey($row.FaixaId)) { $status = [string]$Acquisition[$row.FaixaId] }
+            if ($OnlyNotAcquired -and $status -ne 'nao_adquirida' -and $status -ne 'ausente') { continue }
+            $row.Aquisicao = $(if ($labels.ContainsKey($status)) { $labels[$status] } else { '' })
+        } else { $row.Aquisicao = '' }
+        $rows.Add($row)
     }
     return ,$rows.ToArray()
 }
@@ -448,12 +460,14 @@ function Get-CurationResearchTracks {
         [Parameter(Mandatory)][string]$ResearchId,
         [ValidateSet('Aprovadas','Rejeitadas','Pendentes')][string]$Tab = 'Aprovadas',
         [string[]]$CategoryIds = @(),
-        [string]$Search = ''
+        [string]$Search = '',
+        $Acquisition = $null,
+        [switch]$OnlyNotAcquired
     )
     if ($null -eq $Curation) { return ,@() }
     $index = Get-CurationIndex -Curation $Curation
     $view = Get-CurationResearchView -Index $index -ResearchId $ResearchId
-    return ,(Select-CurationViewRows -View $view -Tab $Tab -CategoryIds $CategoryIds -Search $Search)
+    return ,(Select-CurationViewRows -View $view -Tab $Tab -CategoryIds $CategoryIds -Search $Search -Acquisition $Acquisition -OnlyNotAcquired:$OnlyNotAcquired)
 }
 
 function Get-CurationAllTracks {
@@ -463,12 +477,14 @@ function Get-CurationAllTracks {
         [Parameter(Mandatory)][AllowNull()]$Curation,
         [string[]]$CategoryIds = @(),
         [string]$Search = '',
-        [switch]$IncludeArchived
+        [switch]$IncludeArchived,
+        $Acquisition = $null,
+        [switch]$OnlyNotAcquired
     )
     if ($null -eq $Curation) { return ,@() }
     $index = Get-CurationIndex -Curation $Curation
     $view = Get-CurationAllView -Index $index -IncludeArchived ([bool]$IncludeArchived)
-    return ,(Select-CurationViewRows -View $view -Tab '' -CategoryIds $CategoryIds -Search $Search)
+    return ,(Select-CurationViewRows -View $view -Tab '' -CategoryIds $CategoryIds -Search $Search -Acquisition $Acquisition -OnlyNotAcquired:$OnlyNotAcquired)
 }
 
 function Get-CurationCategoryList {
