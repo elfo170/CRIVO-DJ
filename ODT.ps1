@@ -141,6 +141,7 @@ public static class OdtFolderPicker {
 foreach ($module in @('Common','Metadata','Scanner','Duplicates','History','Organizer','Enrichment','Inbox','Downloader','Rekordbox','UsbHealth','EquipmentCompatibility','UsbBackup','UsbRecovery','Curation','CuePointImport')) {
     Import-Module (Join-Path $AppRoot "Modules\$module.psm1") -Force
 }
+Import-Module (Join-Path $AppRoot 'Modules\CurationLinks.psm1') -Force
 Import-Module (Join-Path $AppRoot 'Modules\Common.psm1') -Force
 
 $script:AppVersion = '0.9.9'
@@ -178,6 +179,8 @@ $script:Curation = $null
 $script:CurationLoadError = $null
 $script:CurationLoadWarningShown = $false
 $script:CurationSearchTimer = $null
+$script:CurationAcquisition = $null
+$script:CurationLinksError = $null
 
 [xml]$xaml = Get-Content -LiteralPath (Join-Path $AppRoot 'UI\MainWindow.xaml') -Raw -Encoding UTF8
 $reader = New-Object System.Xml.XmlNodeReader $xaml
@@ -209,7 +212,7 @@ $controlNames = @(
     'ToolkitRoot','ToolkitSubTabs','ToolkitUsbPathText','ToolkitChooseUsbButton','ToolkitScanUsbButton','ToolkitProblemCount','ToolkitAttentionCount','ToolkitUnknownCount','ToolkitOverallText','ToolkitChecksGrid','ToolkitLimitText','ToolkitExportButton','ToolkitFirstAidButton',
     'EquipmentProfileCombo','ToolkitCompatibilityButton','ToolkitCompatibilityStatus','CompatibilityChecksGrid','CompatibilitySourceText','ToolkitOpenEquipmentSourceButton',
     'ToolkitBackupDestinationText','ToolkitChooseBackupDestinationButton','ToolkitBackupSummaryText','ToolkitBackupResultText','ToolkitCreateBackupButton','ToolkitRecoveryStatusText',
-    'CurationRoot','CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck','CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText',
+    'CurationRoot','CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck','CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText','CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton',
     'TotalCount','ReadyCount','NoGenreCount','DuplicateCount','GenreCounter1','GenreCounter2','GenreCounter3','GenreLabel1','GenreLabel2','GenreLabel3','SearchText','OrganizerListFilterCombo','PreviewGrid','PlanSummary','Progress','EditTrackMetadataButton',
     'ApplyButton','SupportCrivoButton','UndoButton','OpenHistoryButton','StatusText'
 )
@@ -597,6 +600,8 @@ function Invoke-CurrentPlan {
         $ChooseFolderButton.IsEnabled=$false; $ApplyButton.IsEnabled=$false
         $progressAction=New-UiProgressAction -Message {param($current,$total,$name) "Organizando $name ($current de $total)"} -Percent {param($current,$total) [int](($current/[Math]::Max(1,$total))*100)}
         $result = Invoke-OrganizationPlan -Plan $script:Plan -OnProgress $progressAction
+        # Vínculos da aba PESQUISAS seguem os arquivos copiados ou movidos. Falha aqui só vai para o log.
+        try{$linksUpdated=Update-CurationLinksFromOperation -Operation $result.Operation;if($linksUpdated){Write-AppLog -Message "Vínculos de curadoria atualizados pela organização: $linksUpdated."}}catch{Write-AppLog -Message "Falha ao atualizar vínculos de curadoria após a organização ($($_.Exception.GetType().Name))." -Level WARN}
         Refresh-UndoState
         $extra = ''; if ($result.ReportPath) { $extra += "`nRelatório: $($result.ReportPath)" }; if ($result.HistoryPath) { $extra += "`nPonto de restauração criado." }
         if($SendRekordboxCheck.IsChecked){try{$rb=Export-OrganizedPlanToRekordbox -Plan $script:Plan -Operation $result.Operation;if($rb){$needsAnalysis=if($rb.Import.PSObject.Properties['tracksNeedingAnalysis']){[int]$rb.Import.tracksNeedingAnalysis}else{0};$analysisText=if($needsAnalysis -gt 0){"`n$needsAnalysis track(s) aguardam a análise oficial do Rekordbox (waveform e beatgrid)."}else{"`nAs tracks já possuem análise do Rekordbox."};$extra+="`nPlaylist Rekordbox '$($rb.PlaylistName)' gravada diretamente e verificada ($($rb.Count) tracks).$analysisText`nBackup: $($rb.Import.BackupPath)"}}catch{Write-AppLog -Message $_.Exception.ToString() -Level ERROR;$extra+="`nFalha na gravação direta do Rekordbox: $($_.Exception.Message)"}}
@@ -1698,6 +1703,109 @@ function Update-CurationOpenButton {
     $hasUrl=($null -ne $row -and -not[string]::IsNullOrWhiteSpace([string]$row.Url))
     $CurationOpenButton.IsEnabled=$hasUrl
     $CurationOpenButton.ToolTip=if($hasUrl){'Abre no navegador o link da faixa no SoundCloud.'}elseif($null -ne $row){'Esta música não tem um link de faixa do SoundCloud para abrir.'}else{'Selecione uma música na lista.'}
+    Update-CurationLinkButtons
+}
+
+function Get-CurationSelectedLinkStatus {
+    $row=$CurationTracksGrid.SelectedItem
+    if($null -eq $row -or $null -eq $script:CurationAcquisition){return $null}
+    $id=[string]$row.FaixaId
+    if($script:CurationAcquisition.ContainsKey($id)){return [string]$script:CurationAcquisition[$id]}
+    return 'nao_adquirida'
+}
+
+function Update-CurationLinkButtons {
+    $row=$CurationTracksGrid.SelectedItem
+    $canLink=($null -ne $row -and $null -ne $script:Curation -and -not$script:CurationLinksError)
+    $status=Get-CurationSelectedLinkStatus
+    $CurationLinkButton.IsEnabled=$canLink
+    $CurationUnlinkButton.IsEnabled=($canLink -and $null -ne $status -and $status -ne 'nao_adquirida')
+    if($script:CurationLinksError){
+        $CurationLinkButton.ToolTip=$script:CurationLinksError;$CurationUnlinkButton.ToolTip=$script:CurationLinksError
+    }elseif($null -eq $row){
+        $CurationLinkButton.ToolTip='Selecione uma música na lista.';$CurationUnlinkButton.ToolTip='Selecione uma música na lista.'
+    }else{
+        $CurationLinkButton.ToolTip=if($status -and $status -ne 'nao_adquirida'){'Troca o arquivo de áudio vinculado a esta música.'}else{'Escolhe no computador o arquivo de áudio desta música.'}
+        $CurationUnlinkButton.ToolTip=if($CurationUnlinkButton.IsEnabled){'Remove o vínculo desta música. O arquivo de áudio não é apagado.'}else{'Esta música não tem arquivo vinculado.'}
+    }
+}
+
+function Update-CurationAcquisition {
+    # Lê os vínculos e confere se os arquivos ainda existem. Falha aqui nunca derruba a aba nem apaga nada.
+    if($null -eq $script:Curation){$script:CurationAcquisition=$null;$script:CurationLinksError=$null;return}
+    try{
+        $script:CurationAcquisition=Get-CurationAcquisitionMap
+        $script:CurationLinksError=$null
+    }catch{
+        $script:CurationAcquisition=$null
+        $script:CurationLinksError='Os vínculos de arquivos não puderam ser lidos. Nada foi alterado; feche o CRIVO e confira o arquivo vinculos.json na pasta Curadoria.'
+        Write-AppLog -Message "Vínculos de curadoria ilegíveis ($($_.Exception.GetType().Name))." -Level WARN
+    }
+}
+
+function Get-CurationAudioDialogFilter {
+    $patterns=@($script:Settings.AudioExtensions|ForEach-Object{'*'+([string]$_).ToLowerInvariant()})
+    return "Arquivos de áudio ($($patterns -join ', '))|$($patterns -join ';')"
+}
+
+function Select-CurationTrackRow {
+    param([string]$TrackId)
+    foreach($item in @($CurationTracksGrid.ItemsSource)){
+        if($null -ne $item -and [string]$item.FaixaId -eq $TrackId){$CurationTracksGrid.SelectedItem=$item;break}
+    }
+    Update-CurationOpenButton
+}
+
+function Invoke-CurationLinkFile {
+    param([string]$Path,[switch]$Quiet)
+    $row=$CurationTracksGrid.SelectedItem
+    if($null -eq $row -or $null -eq $script:Curation){return $false}
+    if($script:CurationLinksError){if(-not$Quiet){Show-Message $script:CurationLinksError 'Vínculos ilegíveis' Warning};return $false}
+    $trackId=[string]$row.FaixaId
+    if([string]::IsNullOrWhiteSpace($Path)){
+        $dialog=New-Object Microsoft.Win32.OpenFileDialog
+        $dialog.Title='Escolha o arquivo de áudio desta música'
+        $dialog.Filter=Get-CurationAudioDialogFilter
+        $dialog.Multiselect=$false
+        if($dialog.ShowDialog($window) -ne $true){return $false}
+        $Path=$dialog.FileName
+    }
+    $extension=[IO.Path]::GetExtension($Path)
+    if(@($script:Settings.AudioExtensions|Where-Object{[string]::Equals([string]$_,$extension,[StringComparison]::OrdinalIgnoreCase)}).Count -eq 0){
+        if(-not$Quiet){Show-Message 'Esse arquivo não está num formato de áudio aceito pelo CRIVO. Escolha um arquivo de música.' 'Formato não aceito' Warning}
+        return $false
+    }
+    $status=Get-CurationSelectedLinkStatus
+    if(-not$Quiet -and $status -and $status -ne 'nao_adquirida'){
+        if(-not(Show-CrivoConfirm -Message "Esta música já tem um arquivo vinculado.`n`nTrocar pelo arquivo escolhido? Nenhum arquivo de áudio é apagado nem alterado." -Title 'Trocar arquivo vinculado' -ConfirmText 'TROCAR')){return $false}
+    }
+    try{
+        [void](Set-CurationLink -TrackId $trackId -Path $Path -Method manual -Confidence alta -SourceUrl ([string]$row.Url))
+        Write-AppLog -Message "Arquivo vinculado manualmente à música $trackId."
+    }catch{
+        Write-AppLog -Message "Falha ao vincular arquivo à música $trackId ($($_.Exception.GetType().Name))." -Level WARN
+        if(-not$Quiet){Show-Message 'Não foi possível vincular o arquivo. Confira se ele ainda existe e tente de novo.' 'Vínculo não salvo' Warning}
+        return $false
+    }
+    Update-CurationAcquisition;Update-CurationTracksView;Select-CurationTrackRow $trackId
+    return $true
+}
+
+function Invoke-CurationUnlink {
+    param([switch]$Confirmed)
+    $row=$CurationTracksGrid.SelectedItem
+    if($null -eq $row -or $script:CurationLinksError){return $false}
+    $trackId=[string]$row.FaixaId
+    if(-not$Confirmed -and -not(Show-CrivoConfirm -Message "Desvincular o arquivo desta música?`n`nO arquivo de áudio continua onde está; só a ligação com a pesquisa é removida." -Title 'Desvincular arquivo' -ConfirmText 'DESVINCULAR')){return $false}
+    try{
+        if(Remove-CurationLink -TrackId $trackId){Write-AppLog -Message "Vínculo removido da música $trackId."}
+    }catch{
+        Write-AppLog -Message "Falha ao desvincular a música $trackId ($($_.Exception.GetType().Name))." -Level WARN
+        Show-Message 'Não foi possível remover o vínculo. Nada foi alterado.' 'Vínculo mantido' Warning
+        return $false
+    }
+    Update-CurationAcquisition;Update-CurationTracksView;Select-CurationTrackRow $trackId
+    return $true
 }
 
 function Update-CurationTracksView {
@@ -1706,9 +1814,13 @@ function Update-CurationTracksView {
     $tab=Get-CurationSelectedTab;$search=[string]$CurationSearchText.Text
     $categoryIds=[string[]]@($CurationCategoryList.SelectedItems|ForEach-Object{[string]$_.Id})
     $research=$CurationResearchGrid.SelectedItem;$rows=@()
+    $CurationOnlyNotAcquiredCheck.IsEnabled=($null -ne $script:Curation -and -not$script:CurationLinksError)
+    $onlyNotAcquired=([bool]$CurationOnlyNotAcquiredCheck.IsChecked -and $CurationOnlyNotAcquiredCheck.IsEnabled)
+    $acquisition=$script:CurationAcquisition
+    if($null -eq $acquisition -and -not$script:CurationLinksError){$acquisition=@{}}
     if($null -ne $script:Curation){
-        if($tab -eq 'Todas'){$rows=Get-CurationAllTracks -Curation $script:Curation -CategoryIds $categoryIds -Search $search -IncludeArchived:([bool]$CurationShowArchivedCheck.IsChecked)}
-        elseif($null -ne $research){$rows=Get-CurationResearchTracks -Curation $script:Curation -ResearchId ([string]$research.Id) -Tab $tab -CategoryIds $categoryIds -Search $search}
+        if($tab -eq 'Todas'){$rows=Get-CurationAllTracks -Curation $script:Curation -CategoryIds $categoryIds -Search $search -IncludeArchived:([bool]$CurationShowArchivedCheck.IsChecked) -Acquisition $acquisition -OnlyNotAcquired:$onlyNotAcquired}
+        elseif($null -ne $research){$rows=Get-CurationResearchTracks -Curation $script:Curation -ResearchId ([string]$research.Id) -Tab $tab -CategoryIds $categoryIds -Search $search -Acquisition $acquisition -OnlyNotAcquired:$onlyNotAcquired}
     }
     $CurationTracksGrid.ItemsSource=$rows
     if($script:CurationLoadError){$CurationSummaryText.Text='A curadoria importada não pôde ser lida. Importe o backup do CuePoint de novo ou esqueça a importação.'}
@@ -1716,7 +1828,7 @@ function Update-CurationTracksView {
     else{
         $label=switch($tab){'Rejeitadas'{'rejeitada(s)'}'Pendentes'{'pendente(s) de classificação'}'Todas'{'música(s) em todas as pesquisas'}default{'aprovada(s)'}}
         $scope=if($tab -eq 'Todas'){''}elseif($null -ne $research){" • $([string]$research.Nome)"}else{' • escolha uma pesquisa'}
-        $filters=@();if($categoryIds.Count){$filters+="$($categoryIds.Count) categoria(s) marcada(s)"};if(-not[string]::IsNullOrWhiteSpace($search)){$filters+='busca ativa'}
+        $filters=@();if($categoryIds.Count){$filters+="$($categoryIds.Count) categoria(s) marcada(s)"};if(-not[string]::IsNullOrWhiteSpace($search)){$filters+='busca ativa'};if($onlyNotAcquired){$filters+='só não adquiridas'}
         $CurationSummaryText.Text="$($rows.Count) $label$scope$(if($filters.Count){' • '+($filters -join ' • ')})"
     }
     Update-CurationOpenButton
@@ -1745,7 +1857,24 @@ function Initialize-CurationView {
         $CurationSourceText.Text="Backup do CuePoint de $(Format-CurationDate ([string]$import.criadoEm)), importado em $(Format-CurationDate ([string]$import.importadoEm)) • $(@($script:Curation.pesquisas).Count) pesquisa(s) • $(@($script:Curation.faixas).Count) música(s)"
     }
     $CurationCategoryList.ItemsSource=(Get-CurationCategoryList -Curation $script:Curation)
+    Update-CurationAcquisition
     Update-CurationResearchList
+}
+
+function Update-CurationAcquisitionView {
+    # Reconfere os vínculos (arquivo apagado vira AUSENTE) e só redesenha a lista se algum status mudou.
+    if($null -eq $script:Curation){return}
+    $before=$script:CurationAcquisition;$beforeError=$script:CurationLinksError
+    Update-CurationAcquisition
+    $changed=($beforeError -ne $script:CurationLinksError) -or (($null -eq $before) -ne ($null -eq $script:CurationAcquisition))
+    if(-not$changed -and $null -ne $before){
+        if($before.Count -ne $script:CurationAcquisition.Count){$changed=$true}
+        else{foreach($key in @($script:CurationAcquisition.Keys)){if(-not$before.ContainsKey($key) -or [string]$before[$key] -ne [string]$script:CurationAcquisition[$key]){$changed=$true;break}}}
+    }
+    if(-not$changed){return}
+    $selectedId=if($null -ne $CurationTracksGrid.SelectedItem){[string]$CurationTracksGrid.SelectedItem.FaixaId}else{''}
+    Update-CurationTracksView
+    if($selectedId){Select-CurationTrackRow $selectedId}
 }
 
 function Show-CurationLoadWarning {
@@ -1787,7 +1916,15 @@ function Invoke-CurationImport {
         return $false
     }
     $script:CurationLoadWarningShown=$false
-    Initialize-CurationView;Update-ContextInformation
+    Initialize-CurationView
+    # Faixas provisórias que viraram definitivas levam o vínculo junto. Conflito mantém os dois vínculos.
+    if($null -ne $script:Curation){
+        try{
+            $sync=Sync-CurationLinksWithCuration -Curation $script:Curation
+            if($sync.Migrados -or $sync.Conflitos){Write-AppLog -Message "Vínculos de curadoria após a importação: $($sync.Migrados) migrado(s), $($sync.Conflitos) conflito(s).";Update-CurationAcquisition;Update-CurationTracksView}
+        }catch{Write-AppLog -Message "Falha ao conferir vínculos de curadoria após a importação ($($_.Exception.GetType().Name))." -Level WARN}
+    }
+    Update-ContextInformation
     if(-not$Quiet){Show-Message "Importação concluída: $($summary.Pesquisas) pesquisa(s), $($summary.Faixas) música(s), $($summary.Aprovadas) aprovada(s) e $($summary.Rejeitadas) rejeitada(s).`n`nO CuePoint e o backup não foram alterados." 'Backup importado'}
     return $true
 }
@@ -1861,12 +1998,16 @@ $script:CurationSearchTimer.Add_Tick({Update-CurationTracksView})
 $CurationSearchText.Add_TextChanged({$script:CurationSearchTimer.Stop();$script:CurationSearchTimer.Start()})
 $CurationTracksGrid.Add_SelectionChanged({Update-CurationOpenButton})
 $CurationOpenButton.Add_Click({Open-CurationTrackInBrowser})
+$CurationOnlyNotAcquiredCheck.Add_Click({Update-CurationTracksView})
+$CurationLinkButton.Add_Click({[void](Invoke-CurationLinkFile)})
+$CurationUnlinkButton.Add_Click({[void](Invoke-CurationUnlink)})
 
 $UndoButton.Add_Click({
     $operation = Select-HistoryOperation
     if (-not $operation) { Refresh-UndoState; return }
     if (Show-CrivoConfirm -Message "Desfazer a organização de $($operation.Date)?" -Title 'Confirmar desfazer' -ConfirmText 'DESFAZER') {
         $result=@(Undo-Operation -Operation $operation); $errors=@($result | Where-Object Status -in @('Erro','Conflito')).Count; Refresh-UndoState
+        try{$linksReverted=Update-CurationLinksFromUndo -Operation $operation;if($linksReverted){Write-AppLog -Message "Vínculos de curadoria restaurados pelo desfazer: $linksReverted."}}catch{Write-AppLog -Message "Falha ao restaurar vínculos de curadoria após desfazer ($($_.Exception.GetType().Name))." -Level WARN}
         Show-Message "Desfazer concluído. $($result.Count-$errors) item(ns) restaurado(s); $errors conflito(s)/erro(s)."
     }
 })
@@ -1938,8 +2079,8 @@ $PreviewGrid.Add_CellEditEnding({
 $window.Add_DragOver({param($s,$e);if($e.Data.GetDataPresent([Windows.DataFormats]::FileDrop)){$e.Effects=[Windows.DragDropEffects]::Copy}else{$e.Effects=[Windows.DragDropEffects]::None};$e.Handled=$true})
 $window.Add_Drop({param($s,$e);$paths=@($e.Data.GetData([Windows.DataFormats]::FileDrop));if($paths.Count -and (Test-Path -LiteralPath $paths[0] -PathType Container)){Load-SourceFolder -Path $paths[0]}})
 $window.Add_PreviewKeyDown({param($s,$e);if($MainTabs.SelectedIndex -eq 0 -and -not$DownloadUrlText.IsKeyboardFocusWithin -and $e.Key -eq [Windows.Input.Key]::V -and [Windows.Input.Keyboard]::Modifiers.HasFlag([Windows.Input.ModifierKeys]::Control)){try{if([Windows.Clipboard]::ContainsText()){if((Add-DownloadLinksToGrid -Text ([Windows.Clipboard]::GetText())) -gt 0){$e.Handled=$true}}}catch{Write-AppLog -Message $_.Exception.ToString() -Level WARN}}})
-$MainTabs.Add_SelectionChanged({param($s,$e);if($e.OriginalSource -eq $MainTabs){Update-ContextInformation;if($MainTabs.SelectedIndex -eq 4){Show-CurationLoadWarning}}})
-$window.Add_Activated({Update-ContextInformation})
+$MainTabs.Add_SelectionChanged({param($s,$e);if($e.OriginalSource -eq $MainTabs){Update-ContextInformation;if($MainTabs.SelectedIndex -eq 4){Update-CurationAcquisitionView;Show-CurationLoadWarning}}})
+$window.Add_Activated({Update-ContextInformation;if($MainTabs.SelectedIndex -eq 4){Update-CurationAcquisitionView}})
 
 $DownloadQueueGrid.ItemsSource=$script:DownloadQueue
 $script:DownloadTimer=New-Object Windows.Threading.DispatcherTimer;$script:DownloadTimer.Interval=[TimeSpan]::FromMilliseconds(700)
@@ -2038,7 +2179,7 @@ Initialize-CurationView
 if ($ValidateOnly) {
     if (-not $window.Icon) { throw 'O ícone próprio do CRIVO DJ não foi carregado na janela.' }
     $tabOrder=@($MainTabs.Items|ForEach-Object{[string]$_.Header}) -join '|';if($tabOrder -ne 'BAIXAR|ORGANIZAR|AUDITORIA|KIT DE FERRAMENTAS USB|PESQUISAS'){throw "Ordem de abas inválida: $tabOrder"}
-    foreach($curationControl in @('CurationRoot','CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck','CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText')){if(-not(Get-Variable -Name $curationControl -Scope Script -ValueOnly -ErrorAction SilentlyContinue)){throw "Controle da aba Pesquisas não foi carregado: $curationControl"}}
+    foreach($curationControl in @('CurationRoot','CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck','CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText','CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton')){if(-not(Get-Variable -Name $curationControl -Scope Script -ValueOnly -ErrorAction SilentlyContinue)){throw "Controle da aba Pesquisas não foi carregado: $curationControl"}}
     $curationHeaders=@($CurationTracksGrid.Columns|ForEach-Object{[string]$_.Header});foreach($header in @('MÚSICA','ARTISTA','CATEGORIAS','DECISÃO','PROVISÓRIA','CONFLITO','AQUISIÇÃO')){if($curationHeaders -notcontains $header){throw "A coluna '$header' da aba Pesquisas não foi carregada."}}
     $curationTabs=@($CurationTabCombo.Items|ForEach-Object{[string]$_.Tag}) -join '|';if($curationTabs -ne 'Aprovadas|Rejeitadas|Pendentes|Todas'){throw "Opções da aba Pesquisas inválidas: $curationTabs"}
     if(-not$SourceText -or -not$SendRekordboxCheck -or -not$OrganizerPlaylistNameText -or -not$PlaylistNameFromFolderRadio -or -not$PlaylistNameCustomRadio -or -not$TemplateVariablesButton -or -not$OrganizerListFilterCombo -or -not$EditTrackMetadataButton -or -not$AuditLibraryModeButton -or -not$AuditUsbModeButton -or -not$AuditUsbPathText -or -not$AuditFilterCombo -or -not$EditAuditMetadataButton -or -not$ReviewAuditButton -or -not$AuditDuplicateCount -or -not$ToolkitSubTabs -or -not$ToolkitUsbPathText -or -not$ToolkitScanUsbButton -or -not$ToolkitChecksGrid -or -not$ToolkitExportButton -or -not$EquipmentProfileCombo -or -not$ToolkitCompatibilityButton -or -not$CompatibilityChecksGrid -or -not$ToolkitOpenEquipmentSourceButton -or -not$ToolkitBackupDestinationText -or -not$ToolkitCreateBackupButton -or -not$ToolkitRecoveryStatusText -or -not$SystemCheckButton -or -not$ExportDiagnosticButton -or -not$EnvironmentStatusText){throw 'Controles do fluxo Baixar > Organizar > Auditoria > Kit de ferramentas USB não foram carregados.'}
@@ -2099,7 +2240,32 @@ if ($ValidateOnly) {
                 if($CurationTracksGrid.Items.Count -ne [int]$selectedResearch.($check[1])){throw "A aba $($check[0]) mostrou $($CurationTracksGrid.Items.Count) música(s), mas a pesquisa tem $($selectedResearch.($check[1]))."}
             }
             Select-ComboTag $CurationTabCombo 'Aprovadas'
-            if(@($CurationTracksGrid.Items|Where-Object{[string]$_.Aquisicao -ne ''}).Count){throw 'A coluna AQUISIÇÃO deve ficar vazia nesta etapa.'}
+            # Vínculos: sem arquivo, tudo NÃO ADQUIRIDA; vincular, apagar o arquivo e desvincular sem tocar no áudio.
+            if($CurationTracksGrid.Items.Count -lt 1 -or @($CurationTracksGrid.Items|Where-Object{[string]$_.Aquisicao -ne 'NÃO ADQUIRIDA'}).Count){throw 'Sem vínculos, a coluna AQUISIÇÃO deve mostrar NÃO ADQUIRIDA em todas as músicas.'}
+            if($CurationLinkButton.IsEnabled -or $CurationUnlinkButton.IsEnabled){throw 'VINCULAR ARQUIVO… e DESVINCULAR não podem ficar ativos sem uma música selecionada.'}
+            $approvedBeforeLink=$CurationTracksGrid.Items.Count;$CurationTracksGrid.SelectedIndex=0;$linkedTrackId=[string]$CurationTracksGrid.SelectedItem.FaixaId
+            if(-not$CurationLinkButton.IsEnabled -or $CurationUnlinkButton.IsEnabled){throw 'Música sem arquivo deve permitir VINCULAR ARQUIVO… e bloquear DESVINCULAR.'}
+            $validationAudioName='crivo-validacao-vinculo-'+[guid]::NewGuid().ToString('N')+'.mp3'
+            $validationAudio=Join-Path (Join-Path $curationValidationRoot 'Audio') $validationAudioName;[IO.Directory]::CreateDirectory((Split-Path -Parent $validationAudio))|Out-Null
+            [IO.File]::WriteAllBytes($validationAudio,[byte[]](1..64));$validationAudioHash=(Get-FileHash -LiteralPath $validationAudio -Algorithm SHA256).Hash
+            if(Invoke-CurationLinkFile -Path ([IO.Path]::ChangeExtension($validationAudio,'.txt')) -Quiet){throw 'Um arquivo que não é de áudio não pode ser vinculado.'}
+            if(-not(Invoke-CurationLinkFile -Path $validationAudio -Quiet)){throw 'VINCULAR ARQUIVO… falhou na validação.'}
+            if($null -eq $CurationTracksGrid.SelectedItem -or [string]$CurationTracksGrid.SelectedItem.FaixaId -ne $linkedTrackId -or [string]$CurationTracksGrid.SelectedItem.Aquisicao -ne 'ADQUIRIDA' -or -not$CurationUnlinkButton.IsEnabled){throw 'A música vinculada deve aparecer como ADQUIRIDA e permitir DESVINCULAR.'}
+            if(-not(Test-Path -LiteralPath (Get-CurationLinksPath) -PathType Leaf)){throw 'O vínculo não foi gravado em vinculos.json.'}
+            $CurationOnlyNotAcquiredCheck.IsChecked=$true;Update-CurationTracksView
+            if($CurationTracksGrid.Items.Count -ne ($approvedBeforeLink-1) -or @($CurationTracksGrid.Items|Where-Object{[string]$_.FaixaId -eq $linkedTrackId}).Count -or -not$CurationSummaryText.Text.Contains('só não adquiridas')){throw 'O filtro "Só não adquiridas" não escondeu a música vinculada.'}
+            [IO.File]::Delete($validationAudio);Update-CurationAcquisitionView
+            if(@($CurationTracksGrid.Items|Where-Object{[string]$_.FaixaId -eq $linkedTrackId -and [string]$_.Aquisicao -eq 'AUSENTE'}).Count -ne 1){throw 'Arquivo vinculado apagado deve aparecer como AUSENTE em "Só não adquiridas".'}
+            if(-not(Test-Path -LiteralPath (Get-CurationLinksPath) -PathType Leaf) -or $null -eq (Get-CurationLink -TrackId $linkedTrackId)){throw 'Um arquivo ausente nunca pode apagar o vínculo sozinho.'}
+            $CurationOnlyNotAcquiredCheck.IsChecked=$false;Update-CurationTracksView;Select-CurationTrackRow $linkedTrackId
+            if(-not(Invoke-CurationUnlink -Confirmed) -or $null -ne (Get-CurationLink -TrackId $linkedTrackId) -or [string]$CurationTracksGrid.SelectedItem.Aquisicao -ne 'NÃO ADQUIRIDA' -or $CurationUnlinkButton.IsEnabled){throw 'DESVINCULAR não voltou a música para NÃO ADQUIRIDA.'}
+            [IO.File]::WriteAllBytes($validationAudio,[byte[]](1..64));[void](Invoke-CurationLinkFile -Path $validationAudio -Quiet)
+            if((Get-FileHash -LiteralPath $validationAudio -Algorithm SHA256).Hash -ne $validationAudioHash){throw 'O arquivo de áudio foi alterado pelo vínculo.'}
+            [void](Invoke-CurationUnlink -Confirmed)
+            $validationLogs=@(Get-ChildItem -LiteralPath $curationValidationRoot -Recurse -File -Filter '*.log' -ErrorAction SilentlyContinue)
+            if(-not$validationLogs.Count){throw 'Os registros dos vínculos não foram gravados no log.'}
+            foreach($validationLog in $validationLogs){$logText=[IO.File]::ReadAllText($validationLog.FullName);if($logText.Contains($validationAudioName) -or $logText.IndexOf($curationValidationRoot,[StringComparison]::OrdinalIgnoreCase) -ge 0){throw 'O log não pode conter caminhos nem nomes de arquivos do usuário.'}}
+            $CurationTracksGrid.SelectedIndex=-1
             $categories=@($CurationCategoryList.Items)
             if($categories.Count){
                 [void]$CurationCategoryList.SelectedItems.Add($categories[0])
