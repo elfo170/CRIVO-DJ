@@ -74,7 +74,7 @@ try {
     Write-Output ('Importadas: {0} pesquisa(s) ({1} arquivada(s)), {2} faixa(s) ({3} provisória(s)), {4} decisão(ões): {5} aprovada(s), {6} rejeitada(s), {7} em conflito; {8} categoria(s), {9} classificação(ões), {10} playlist(s), {11} item(ns) de playlist' -f `
         $script:summary.Pesquisas, $script:summary.PesquisasArquivadas, $script:summary.Faixas, $script:summary.Provisorias, $script:summary.Decisoes, $script:summary.Aprovadas, $script:summary.Rejeitadas, $script:summary.DecisoesEmConflito, $script:summary.Categorias, $script:summary.Classificacoes, $script:summary.Playlists, $script:summary.ItensPlaylist)
     $discarded = $script:summary.Descartados
-    Write-Output ('Descartados: {0} excluído(s), {1} de outro usuário, {2} provisória(s) mesclada(s), {3} ciclo(s), {4} referência(s), {5} decisão(ões) duplicada(s)' -f $discarded.Excluidos, $discarded.OutroUsuario, $discarded.Mescladas, $discarded.CiclosMesclagem, $discarded.ReferenciasDescartadas, $discarded.DecisoesDuplicadas)
+    Write-Output ('Descartados: {0} excluído(s), {1} de outro usuário, {2} provisória(s) mesclada(s), {3} ciclo(s), {4} referência(s), {5} decisão(ões) duplicada(s); {6} URL(s) recusada(s) na normalização' -f $discarded.Excluidos, $discarded.OutroUsuario, $discarded.Mescladas, $discarded.CiclosMesclagem, $discarded.ReferenciasDescartadas, $discarded.DecisoesDuplicadas, $discarded.UrlsRecusadas)
 
     if ($PorPesquisa) {
         $curation = Get-CrivoCuration

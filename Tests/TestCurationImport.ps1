@@ -89,8 +89,10 @@ try {
     Assert-True ($null -ne $found -and $found.FullName -eq $newer) 'o backup mais novo deve ser encontrado, sem .tmp nem outros arquivos'
     Assert-True ($null -eq (Find-CuePointBackup -Folders @((Join-Path $testRoot 'pasta-inexistente')))) 'sem backup, a busca deve devolver nada'
 
-    # Importação válida.
+    # Importação válida. O LogLevel fica explícito para que a conferência do log seja determinística.
     Use-DataRoot 'Valida'
+    [IO.Directory]::CreateDirectory((Join-Path $env:ODT_DATA_ROOT 'Config')) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $env:ODT_DATA_ROOT 'Config\settings.json'), '{"LogLevel":"Detailed"}', [Text.UTF8Encoding]::new($false))
     $summary = Import-CuePointBackup -Path $valid
     $curationPath = Get-CrivoCurationPath
     Assert-True (Test-Path -LiteralPath $curationPath -PathType Leaf) 'a importação deve gravar curadoria.json'
@@ -100,7 +102,7 @@ try {
     Assert-True ($summary.Faixas -eq 5 -and $summary.Provisorias -eq 1 -and $summary.FaixasComConflito -eq 1) 'devem entrar 5 faixas, 1 provisória e 1 com conflito'
     Assert-True ($summary.Decisoes -eq 6 -and $summary.Aprovadas -eq 4 -and $summary.Rejeitadas -eq 2 -and $summary.DecisoesEmConflito -eq 1) 'contagens de decisões incorretas'
     Assert-True ($summary.Classificacoes -eq 3 -and $summary.Playlists -eq 1 -and $summary.ItensPlaylist -eq 4) 'contagens de classificações e playlists incorretas'
-    Assert-True ($summary.Descartados.Excluidos -eq 4 -and $summary.Descartados.OutroUsuario -eq 4 -and $summary.Descartados.ReferenciasDescartadas -eq 3 -and $summary.Descartados.Mescladas -eq 1 -and $summary.Descartados.CiclosMesclagem -eq 0) 'contagens de descartados incorretas'
+    Assert-True ($summary.Descartados.Excluidos -eq 4 -and $summary.Descartados.OutroUsuario -eq 4 -and $summary.Descartados.ReferenciasDescartadas -eq 3 -and $summary.Descartados.Mescladas -eq 1 -and $summary.Descartados.CiclosMesclagem -eq 0 -and $summary.Descartados.DecisoesDuplicadas -eq 0 -and $summary.Descartados.UrlsRecusadas -eq 0) 'contagens de descartados incorretas'
 
     $curation = Get-CrivoCuration
     Assert-True ($curation.versao -eq 1) 'o modelo deve ter versao 1'
@@ -129,6 +131,9 @@ try {
     Assert-True (-not (@($curation.decisoes | Where-Object { $_.faixaId -eq $TP }).Count -gt 0)) 'nenhuma decisão pode apontar para a provisória mesclada'
     $track5 = (Find-Record $curation.faixas $T5)[0]
     Assert-True ($track5.provisoria -and $null -eq @($track5.fontes)[0].urn -and @($track5.fontes)[0].url -eq 'https://soundcloud.com/artista-sintetico/faixa-cinco') 'a provisória sem urn deve ficar marcada, com a URL normalizada'
+    foreach ($track in @($curation.faixas)) {
+        foreach ($fonte in @($track.fontes)) { Assert-True ($null -eq $fonte.urlRecusada -and ($null -eq $fonte.url -or $fonte.url -ceq (ConvertTo-NormalizedSoundCloudUrl -Url $fonte.url))) 'toda url de fonte deve estar normalizada, sem URL recusada na fixture válida' }
+    }
     $track4 = (Find-Record $curation.faixas $T4)[0]
     Assert-True (@($track4.conflitos).Count -eq 1 -and @($track4.conflitos)[0] -eq 'title') 'o campo com valores divergentes em _c deve ser marcado como conflito'
     Assert-True (@($curation.decisoes | Where-Object { $_.faixaId -eq $T4 })[0].emConflito) 'a decisão com valores divergentes deve ficar em conflito'
@@ -142,12 +147,12 @@ try {
     $positions.Sort([StringComparer]::Ordinal)
     Assert-True (($positions -join ',') -ceq 'B,Z,a,b') 'as posições da playlist devem ser preservadas e ordenáveis de forma ordinal'
 
-    # Só contagens no log.
+    # Só contagens no log: a linha da importação precisa existir antes de procurar termos proibidos.
     $logFolder = Join-Path $env:ODT_DATA_ROOT 'Logs'
-    if (Test-Path -LiteralPath $logFolder) {
-        $logText = (Get-ChildItem -LiteralPath $logFolder -File | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 }) -join "`n"
-        foreach ($private in @('Faixa Um','Pesquisa Sintética','soundcloud.com','Playlist Sintética',$valid)) { Assert-True (-not $logText.Contains($private)) "o log não deve conter títulos, nomes, URLs ou caminhos: $private" }
-    }
+    Assert-True (Test-Path -LiteralPath $logFolder -PathType Container) 'a importação deve gravar no log do CRIVO'
+    $logText = (Get-ChildItem -LiteralPath $logFolder -File | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 }) -join "`n"
+    Assert-True ($logText -match 'Curadoria importada do CuePoint: 2 pesquisa\(s\), 5 faixa\(s\), 6 decisão\(ões\), 2 categoria\(s\), 1 playlist\(s\) em \d+ ms\.') 'o log deve registrar a importação só com contagens'
+    foreach ($private in @('Faixa Um','Pesquisa Sintética','soundcloud.com','Playlist Sintética','Pico','Artista Sintético',$valid,$source)) { Assert-True (-not $logText.Contains($private)) "o log não deve conter títulos, nomes, URLs ou caminhos: $private" }
 
     # Reimportar não duplica.
     $firstJson = $json
@@ -181,6 +186,7 @@ try {
     $missingMessage = $null
     try { Import-CuePointBackup -Path (Join-Path $source 'nao-existe.json') | Out-Null } catch { $missingMessage = $_.Exception.Message }
     Assert-True ($null -ne $missingMessage -and -not (Test-Path -LiteralPath (Get-CrivoCurationFolder))) 'um arquivo inexistente deve falhar sem gravar nada'
+    Assert-True ($missingMessage.Contains('nao-existe.json') -and -not $missingMessage.Contains($source) -and -not $missingMessage.Contains($testRoot)) "a mensagem de backup ausente deve trazer só o nome do arquivo, sem o caminho: '$missingMessage'"
     $notUtf8 = Join-Path $source 'nao-utf8.json'
     [IO.File]::WriteAllBytes($notUtf8, [byte[]](0x7B, 0x22, 0x66, 0xE9, 0x22, 0x7D))
     $utf8Message = $null
@@ -199,6 +205,24 @@ try {
     Assert-True ((Get-CrivoCuration).versao -eq 1) 'um temporário residual não deve afetar a leitura'
     Remove-Item -LiteralPath "$curationPath.residual.tmp" -Force
 
+    # curadoria.json ilegível gera erro claro; só a ausência do arquivo significa "nada importado".
+    $unreadableCases = [ordered]@{ truncado = '{"versao":1,"faixas":['; vazio = ''; outroJson = '[1,2,3]'; semVersao = '{"faixas":[]}' }
+    foreach ($name in $unreadableCases.Keys) {
+        Use-DataRoot ('Corrompida-' + $name)
+        [IO.Directory]::CreateDirectory((Get-CrivoCurationFolder)) | Out-Null
+        [IO.File]::WriteAllText((Get-CrivoCurationPath), $unreadableCases[$name], [Text.UTF8Encoding]::new($false))
+        $readMessage = $null
+        try { Get-CrivoCuration | Out-Null } catch { $readMessage = $_.Exception.Message }
+        Assert-True ($null -ne $readMessage -and $readMessage.Contains('ilegível ou corrompida')) "curadoria.json $name deve gerar erro de leitura, não ser tratado como ausente"
+    }
+    Use-DataRoot 'Corrompida-naoUtf8'
+    [IO.Directory]::CreateDirectory((Get-CrivoCurationFolder)) | Out-Null
+    [IO.File]::WriteAllBytes((Get-CrivoCurationPath), [byte[]](0x7B, 0x22, 0x66, 0xE9, 0x22, 0x3A, 0x31, 0x7D))
+    $readMessage = $null
+    try { Get-CrivoCuration | Out-Null } catch { $readMessage = $_.Exception.Message }
+    Assert-True ($null -ne $readMessage -and $readMessage.Contains('ilegível ou corrompida')) 'curadoria.json fora de UTF-8 deve gerar erro de leitura'
+    Use-DataRoot 'Valida'
+
     # Casos de mesclagem montados em memória sobre a fixture válida.
     $backup = Read-CuePointBackup -Path $valid
     $decisions = $backup['data']['entities']['decision']
@@ -209,6 +233,32 @@ try {
     $duplicate = ConvertTo-CrivoCuration -Backup $backup
     $both = @($duplicate.Curation.decisoes | Where-Object { $_.faixaId -eq $T3 -and $_.pesquisaId -eq $R1 })
     Assert-True ($both.Count -eq 1 -and -not $both[0].aprovada -and $both[0].emConflito -and $duplicate.Stats.DecisoesDuplicadas -eq 1) 'duas decisões que a mesclagem junta devem virar uma, a mais recente, em conflito'
+
+    # A decisão descartada na mesclagem tinha _c divergente: a marca de conflito não pode sumir.
+    $backup = Read-CuePointBackup -Path $valid
+    $decisions = $backup['data']['entities']['decision']
+    $older = New-Object 'Collections.Generic.Dictionary[string,object]'
+    foreach ($key in $decisions[2].Keys) { $older[$key] = $decisions[2][$key] }
+    $older['id'] = '50000000-0000-4000-8000-000000000002'; $older['track_id'] = $T3; $older['decision'] = $true; $older['updated_at'] = '2025-12-01T00:00:00.000Z'
+    $older['_c'] = $decisions[3]['_c']
+    $backup['data']['entities']['decision'] = [object[]]($decisions + @($older))
+    $loserConflict = ConvertTo-CrivoCuration -Backup $backup
+    $kept = @($loserConflict.Curation.decisoes | Where-Object { $_.faixaId -eq $T3 -and $_.pesquisaId -eq $R1 })
+    Assert-True ($kept.Count -eq 1 -and $kept[0].id -eq [string]$decisions[2]['id'] -and $kept[0].aprovada -and $kept[0].emConflito) 'o conflito (_c) da decisão descartada na mesclagem deve ser mantido na que fica'
+
+    # URL recusada pela normalização nunca vira url de fonte; fica só em urlRecusada.
+    $backup = Read-CuePointBackup -Path $valid
+    foreach ($track in $backup['data']['entities']['track']) {
+        if ($track['id'] -eq $T5) { $track['soundcloud_url'] = 'https://soundcloud.com/artista-sintetico/sets/lista-inteira' }
+        if ($track['id'] -eq $T2) { $track['soundcloud_url'] = 'https://example.com/artista-sintetico/faixa-dois' }
+    }
+    $rejected = ConvertTo-CrivoCuration -Backup $backup
+    $source5 = @(@(Find-Record $rejected.Curation.faixas $T5)[0].fontes)
+    Assert-True ($source5.Count -eq 1 -and $null -eq $source5[0].url -and $null -eq $source5[0].urn -and $source5[0].urlRecusada -eq 'https://soundcloud.com/artista-sintetico/sets/lista-inteira') 'a URL de set deve ficar só em urlRecusada, com url nula'
+    Assert-True (@(Find-Record $rejected.Curation.faixas $T5)[0].provisoria) 'a provisória com URL recusada continua provisória'
+    $source2 = @(@(Find-Record $rejected.Curation.faixas $T2)[0].fontes)
+    Assert-True ($source2.Count -eq 1 -and $null -eq $source2[0].url -and $source2[0].urn -eq 'soundcloud:tracks:1002' -and $source2[0].urlRecusada -eq 'https://example.com/artista-sintetico/faixa-dois') 'a URL de outro domínio deve ficar só em urlRecusada, mantendo o urn'
+    Assert-True ($rejected.Stats.UrlsRecusadas -eq 2) 'as URLs recusadas devem ser contadas'
 
     $backup = Read-CuePointBackup -Path $valid
     foreach ($track in $backup['data']['entities']['track']) { if ($track['id'] -eq $T3) { $track['merged_into'] = $TP } }
