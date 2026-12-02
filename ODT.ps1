@@ -5,7 +5,8 @@ param(
     [string]$ValidationSource,
     [string]$DownloadValidationFile,
     [switch]$MarketingScreenshots,
-    [string]$MarketingOutput
+    [string]$MarketingOutput,
+    [string]$ValidationCuePointBackup
 )
 
 Set-StrictMode -Version Latest
@@ -137,7 +138,7 @@ public static class OdtFolderPicker {
 }
 '@
 }
-foreach ($module in @('Common','Metadata','Scanner','Duplicates','History','Organizer','Enrichment','Inbox','Downloader','Rekordbox','UsbHealth','EquipmentCompatibility','UsbBackup','UsbRecovery')) {
+foreach ($module in @('Common','Metadata','Scanner','Duplicates','History','Organizer','Enrichment','Inbox','Downloader','Rekordbox','UsbHealth','EquipmentCompatibility','UsbBackup','UsbRecovery','Curation','CuePointImport')) {
     Import-Module (Join-Path $AppRoot "Modules\$module.psm1") -Force
 }
 Import-Module (Join-Path $AppRoot 'Modules\Common.psm1') -Force
@@ -2127,6 +2128,6 @@ if($MarketingScreenshots){
     $StatusText.Text='KIT USB • COMPATIBILIDADE CONFERIDA • CDJ-2000NXS2'
     Save-MarketingScreenshot '07-kit-usb-compatibilidade.png'
 
-    $window.Close();return
+    $window.Close();$return
 }
 $window.ShowDialog() | Out-Null
