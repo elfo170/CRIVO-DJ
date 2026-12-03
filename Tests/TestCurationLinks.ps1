@@ -121,6 +121,17 @@ try {
     $map = Get-CurationAcquisitionMap
     Assert-True ($map[$T3] -eq 'ausente' -and $map[$T1] -eq 'adquirida' -and $map[$T4] -eq 'adquirida' -and $null -ne (Get-CurationLink -TrackId $T3)) 'o mapa de aquisição mostra o ausente e mantém o vínculo'
 
+    # Outro arquivo no mesmo caminho (tamanho diferente do gravado): REVISAR, sem recalcular SHA-256.
+    $fileS = New-FakeAudio (Join-Path $music 'Tamanho\sigma.mp3') 77
+    [void](Set-CurationLink -TrackId 'tamanho-1' -Path $fileS)
+    Assert-True ((Get-CurationAcquisitionMap)['tamanho-1'] -eq 'adquirida') 'com o tamanho gravado, a faixa está adquirida'
+    [IO.File]::WriteAllBytes($fileS, [byte[]](1..20))
+    Assert-True ((Get-CurationAcquisitionMap)['tamanho-1'] -eq 'revisar' -and (Get-CurationAcquisitionStatus -TrackId 'tamanho-1') -eq 'revisar') 'tamanho diferente do gravado vira REVISAR'
+    Assert-True ([long](Get-CurationLink -TrackId 'tamanho-1')['tamanho'] -eq 8) 'conferir o status não regrava o vínculo'
+    [IO.File]::WriteAllBytes($fileS, [byte[]](77, 2, 3, 4, 5, 6, 7, 8))
+    Assert-True ((Get-CurationAcquisitionStatus -TrackId 'tamanho-1') -eq 'adquirida') 'com o tamanho original de volta, a faixa volta a ADQUIRIDA'
+    [void](Remove-CurationLink -TrackId 'tamanho-1')
+
     # Coluna AQUISIÇÃO e filtro "só não adquiridas" na aba Pesquisas.
     Import-CuePointBackup -Path $fixture | Out-Null
     $curation = Get-CrivoCuration
@@ -148,10 +159,43 @@ try {
     $sync = Sync-CurationLinksWithCuration -Curation $merged
     Assert-True ($sync.Migrados -eq 1 -and $sync.Conflitos -eq 1) 'uma migração e um conflito (a definitiva já tinha vínculo)'
     Assert-True ($null -eq (Get-CurationLink -TrackId 'provisoria-1') -and (Get-CurationLink -TrackId 'definitiva-1')['caminho'] -eq [IO.Path]::GetFullPath($fileD)) 'o vínculo da provisória passa para a definitiva'
-    Assert-True ($null -ne (Get-CurationLink -TrackId 'provisoria-2') -and (Get-CurationLink -TrackId $T1)['caminho'] -eq [IO.Path]::GetFullPath($fileA)) 'no conflito, nenhum vínculo é perdido nem trocado'
+    $keptLink = Get-CurationLink -TrackId $T1
+    $conflictEntry = @($keptLink['historico'] | Where-Object { $_['evento'] -eq 'conflito_migracao' })
+    Assert-True ($keptLink['caminho'] -eq [IO.Path]::GetFullPath($fileA)) 'no conflito, o vínculo da definitiva é mantido'
+    Assert-True ($null -eq (Get-CurationLink -TrackId 'provisoria-2') -and -not (Get-CurationLinks).ContainsKey('provisoria-2')) 'no conflito, o vínculo da provisória não fica órfão em vinculos.json'
+    Assert-True ($conflictEntry.Count -eq 1 -and $conflictEntry[0]['detalhe'] -eq 'provisoria-2' -and $conflictEntry[0]['caminho'] -eq [IO.Path]::GetFullPath($fileD) -and $conflictEntry[0]['vinculoAnterior']['sha256'] -eq (Get-Sha $fileD)) 'o vínculo da provisória fica guardado, completo, no histórico da definitiva'
+    Assert-True (Test-Path -LiteralPath $fileD) 'o conflito de migração não toca no arquivo de áudio'
+    $again = Sync-CurationLinksWithCuration -Curation $merged
+    Assert-True ($again.Migrados -eq 0 -and $again.Conflitos -eq 0 -and @((Get-CurationLink -TrackId $T1)['historico'] | Where-Object { $_['evento'] -eq 'conflito_migracao' }).Count -eq 1) 'importar de novo não repete o conflito'
     Assert-True ((Sync-CurationLinksWithCuration -Curation $curation).Migrados -eq 0) 'a curadoria importada sem mescladas vinculadas não muda nada'
 
-    Write-Output 'CURADORIA VÍNCULOS OK: criar, ler, remover, temporário residual, copiar, mover, desfazer, reparo, ausente, aquisição e migração'
+    # Desfazer um DuplicateSkipped: só volta o vínculo que a organização levou; o vínculo que já apontava
+    # para o arquivo existente no destino fica onde está.
+    $dupSource = New-FakeAudio (Join-Path $music 'Duplicada\eps.mp3') 55
+    $first = Invoke-TestOrganization -Paths @($dupSource) -Source (Join-Path $music 'Duplicada') -Destination (Join-Path $music 'DestinoDup') -Action Copy
+    $existing = [IO.Path]::GetFullPath(@($first.Operation.Items)[0].Destination)
+    [void](Set-CurationLink -TrackId 'dup-destino' -Path $existing)
+    [void](Set-CurationLink -TrackId 'dup-origem' -Path $dupSource)
+    $dupPlan = New-OrganizationPlan -Tracks @(New-PlanTrack -Path $dupSource -Artist 'eps') -Source (Join-Path $music 'Duplicada') -Destination (Join-Path $music 'DestinoDup') -Template '{ARTISTA}' -TreeMode FlattenSource -Action Copy -Conflict CompareHash -CreateRestore -Settings $settings
+    $dup = Invoke-OrganizationPlan -Plan $dupPlan
+    Assert-True (@($dup.Operation.Items)[0].Result -eq 'DuplicateSkipped' -and [IO.Path]::GetFullPath(@($dup.Operation.Items)[0].Destination) -eq $existing) 'a organização de teste deve pular a duplicata'
+    Assert-True ((Update-CurationLinksFromOperation -Operation $dup.Operation) -eq 1 -and (Get-CurationLink -TrackId 'dup-origem')['caminho'] -eq $existing) 'a duplicata pulada leva o vínculo da origem ao arquivo existente'
+    $savedDup = @(Get-OperationHistory | Where-Object { [string]$_.Id -eq [string]$dup.Operation.Id })[0]
+    [void](Undo-Operation -Operation $savedDup)
+    Assert-True ((Update-CurationLinksFromUndo -Operation $savedDup) -eq 1) 'desfazer a duplicata devolve só um vínculo'
+    Assert-True ((Get-CurationLink -TrackId 'dup-origem')['caminho'] -eq [IO.Path]::GetFullPath($dupSource)) 'o vínculo levado pela organização volta à origem'
+    Assert-True ((Get-CurationLink -TrackId 'dup-destino')['caminho'] -eq $existing -and @((Get-CurationLink -TrackId 'dup-destino')['historico'] | Where-Object { $_['evento'] -eq 'desfeito' }).Count -eq 0) 'o vínculo que já apontava para o destino não é movido'
+
+    # Cache das buscas no histórico: um AUSENTE já procurado é reaproveitado, mas uma organização nova
+    # (pasta History mudou) refaz a busca e repara o caminho.
+    $cachedOld = New-FakeAudio (Join-Path $music 'Cache\zeta.mp3') 66; $cachedHash = Get-Sha $cachedOld
+    [void](Set-CurationLink -TrackId 'cache-1' -Path $cachedOld)
+    $cachedNew = Join-Path $music 'Cache\Movida\zeta.mp3'; [IO.Directory]::CreateDirectory((Split-Path -Parent $cachedNew)) | Out-Null; [IO.File]::Move($cachedOld, $cachedNew)
+    Assert-True ((Get-CurationAcquisitionMap)['cache-1'] -eq 'ausente' -and (Get-CurationAcquisitionMap)['cache-1'] -eq 'ausente') 'arquivo movido fora do CRIVO fica ausente, também na segunda consulta'
+    [void](Save-OperationHistory -Operation ([pscustomobject]@{ Id = 'cache-op'; Date = '2026-02-03'; Action = 'Move'; Source = (Join-Path $music 'Cache'); Destination = (Join-Path $music 'Cache\Movida'); Items = @([pscustomobject]@{ Index = 0; Source = [IO.Path]::GetFullPath($cachedOld); Destination = [IO.Path]::GetFullPath($cachedNew); Result = 'Moved'; DestinationHash = $cachedHash }) }))
+    Assert-True ((Get-CurationAcquisitionMap)['cache-1'] -eq 'adquirida' -and (Get-CurationLink -TrackId 'cache-1')['caminho'] -eq [IO.Path]::GetFullPath($cachedNew)) 'com o histórico novo, a busca é refeita e o vínculo é reparado'
+
+    Write-Output 'CURADORIA VÍNCULOS OK: criar, ler, remover, temporário residual, copiar, mover, desfazer, reparo, ausente, tamanho, aquisição, migração, conflito, duplicata e cache do histórico'
 } finally {
     Remove-Item Env:ODT_DATA_ROOT -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue }
