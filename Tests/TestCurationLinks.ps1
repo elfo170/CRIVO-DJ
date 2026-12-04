@@ -195,6 +195,28 @@ try {
     [void](Save-OperationHistory -Operation ([pscustomobject]@{ Id = 'cache-op'; Date = '2026-02-03'; Action = 'Move'; Source = (Join-Path $music 'Cache'); Destination = (Join-Path $music 'Cache\Movida'); Items = @([pscustomobject]@{ Index = 0; Source = [IO.Path]::GetFullPath($cachedOld); Destination = [IO.Path]::GetFullPath($cachedNew); Result = 'Moved'; DestinationHash = $cachedHash }) }))
     Assert-True ((Get-CurationAcquisitionMap)['cache-1'] -eq 'adquirida' -and (Get-CurationLink -TrackId 'cache-1')['caminho'] -eq [IO.Path]::GetFullPath($cachedNew)) 'com o histórico novo, a busca é refeita e o vínculo é reparado'
 
+    # Destino da cadeia temporariamente indisponível (HD externo desligado): ausente enquanto falta e
+    # adquirida assim que o arquivo volta, na mesma sessão e sem o histórico mudar.
+    $hdOrigin = New-FakeAudio (Join-Path $music 'HD\Origem\teta.mp3') 88
+    [void](Set-CurationLink -TrackId 'hd-1' -Path $hdOrigin)
+    $hdMoved = Invoke-TestOrganization -Paths @($hdOrigin) -Source (Join-Path $music 'HD\Origem') -Destination (Join-Path $music 'HD\Externo') -Action Move
+    $hdDestination = [IO.Path]::GetFullPath(@($hdMoved.Operation.Items)[0].Destination)
+    $hdOffline = Join-Path $music 'HD\Desligado.mp3'; [IO.File]::Move($hdDestination, $hdOffline)
+    Assert-True ((Get-CurationAcquisitionMap)['hd-1'] -eq 'ausente' -and (Get-CurationAcquisitionMap)['hd-1'] -eq 'ausente') 'com o destino indisponível, a faixa fica ausente'
+    [IO.File]::Move($hdOffline, $hdDestination)
+    Assert-True ((Get-CurationAcquisitionMap)['hd-1'] -eq 'adquirida' -and (Get-CurationLink -TrackId 'hd-1')['caminho'] -eq $hdDestination) 'quando o arquivo volta, a mesma sessão repara o vínculo sem reiniciar'
+
+    # Vínculo reparado pelo histórico (a atualização pós-organização não rodou) volta no desfazer.
+    $raOrigin = New-FakeAudio (Join-Path $music 'Reparo2\Origem\ra.mp3') 99
+    [void](Set-CurationLink -TrackId 'ra-1' -Path $raOrigin)
+    $raMoved = Invoke-TestOrganization -Paths @($raOrigin) -Source (Join-Path $music 'Reparo2\Origem') -Destination (Join-Path $music 'Reparo2\Destino') -Action Move
+    $raDestination = [IO.Path]::GetFullPath(@($raMoved.Operation.Items)[0].Destination)
+    Assert-True ((Get-CurationAcquisitionMap)['ra-1'] -eq 'adquirida' -and (Get-CurationLink -TrackId 'ra-1')['caminho'] -eq $raDestination) 'o reparo leva o vínculo ao destino da organização'
+    $raSaved = @(Get-OperationHistory | Where-Object { [string]$_.Id -eq [string]$raMoved.Operation.Id })[0]
+    [void](Undo-Operation -Operation $raSaved)
+    Assert-True ((Update-CurationLinksFromUndo -Operation $raSaved) -eq 1 -and (Get-CurationLink -TrackId 'ra-1')['caminho'] -eq [IO.Path]::GetFullPath($raOrigin)) 'desfazer devolve à origem o vínculo reparado'
+    Assert-True ((Get-CurationAcquisitionMap)['ra-1'] -eq 'adquirida') 'depois de desfazer, o vínculo reparado continua adquirido'
+
     Write-Output 'CURADORIA VÍNCULOS OK: criar, ler, remover, temporário residual, copiar, mover, desfazer, reparo, ausente, tamanho, aquisição, migração, conflito, duplicata e cache do histórico'
 } finally {
     Remove-Item Env:ODT_DATA_ROOT -ErrorAction SilentlyContinue
