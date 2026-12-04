@@ -51,3 +51,6 @@ desktop.ini
 # Documentações de desenvolvimento
 analise-integracao.md
 planejamento-mvp.md
+# Instalador (.msi gerado por Installer/Build-Installer.ps1)
+*.msi
+*.wixpdb

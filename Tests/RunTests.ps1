@@ -308,6 +308,19 @@ try {
     $missingHandlers=@($buttonNames|Where-Object{$buttonName=$_;$appCode -notmatch ('\$'+[regex]::Escape($buttonName)+'\.Add_(Click|PreviewMouse|Drop)')})
     Assert-True ($buttonNames.Count -ge 30 -and $missingHandlers.Count -eq 0) 'todos os botões visíveis devem possuir um handler'
 
+    # Motores de download ausentes (pasta sem os binários da release): mensagem clara em pt-BR, sem o
+    # caminho da pasta do usuário, em todos os pontos de partida da fila.
+    $missingTools=Join-Path $testRoot 'Pasta-Pessoal-Sem-Motores\Tools'
+    $missingEngine=Join-Path $missingTools 'yt-dlp.exe';$missingSpotify=Join-Path $missingTools 'spotdl.exe'
+    $engineErrors=@(
+        {Start-ODTDownload -Url 'https://soundcloud.com/artista/faixa' -OutputRoot (Join-Path $testRoot 'Fila') -EnginePath $missingEngine},
+        {Start-ODTPlaylistResolver -Url 'https://soundcloud.com/artista/sets/lista' -OutputRoot (Join-Path $testRoot 'Fila') -EnginePath $missingEngine},
+        {Start-ODTSpotifySourceResolver -SpotifyUrl 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC' -OutputRoot (Join-Path $testRoot 'Fila') -SpotifyEnginePath $missingSpotify -DownloadEnginePath $missingEngine}
+    )|ForEach-Object{try{& $_;$null}catch{$_.Exception}}
+    Assert-True (@($engineErrors|Where-Object{$_ -is [IO.FileNotFoundException]}).Count -eq 3) 'motor de download ausente deve falhar com arquivo não encontrado'
+    Assert-True (@($engineErrors|Where-Object{$_.Message.Contains('Pasta-Pessoal') -or $_.Message.Contains($testRoot) -or -not$_.Message.Contains('pasta Tools do CRIVO DJ') -or -not$_.Message.Contains('instalador (.msi)')}).Count -eq 0) 'a mensagem do motor ausente deve orientar a instalação sem mostrar o caminho da pasta'
+    Assert-True ($appCode.Contains('if($_.Exception -is [IO.FileNotFoundException]){$request.Detail=$_.Exception.Message;Write-AppLog -Message $_.Exception.Message -Level ERROR}')) 'a fila deve mostrar e registrar só a mensagem do motor ausente'
+
     Write-Output 'TODOS OS TESTES PASSARAM'
 } finally {
     Remove-Item Env:ODT_DATA_ROOT -ErrorAction SilentlyContinue

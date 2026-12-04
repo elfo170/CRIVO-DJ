@@ -181,6 +181,13 @@ function Get-ODTSoundCloudTrackMetadata {
     return $result
 }
 
+function Assert-ODTDownloadTool {
+    # Ferramenta ausente na pasta Tools: mensagem clara, sem o caminho da pasta do usuário.
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Name)
+    if(Test-Path -LiteralPath $Path -PathType Leaf){return}
+    throw [IO.FileNotFoundException]::new("O $Name não está na pasta Tools do CRIVO DJ. Instale o CRIVO DJ pelo instalador (.msi) ou pelo pacote para Windows da versão, que já trazem os programas de download.")
+}
+
 function Start-ODTDownload {
     param(
         [Parameter(Mandatory)][string]$Url,
@@ -196,7 +203,7 @@ function Start-ODTDownload {
         [string]$InitialThumbnail=''
     )
     if($Url -notmatch '^(https?://|ytsearch\d*:)' ){throw 'O link ou consulta de busca nao e valido.'}
-    if(-not(Test-Path -LiteralPath $EnginePath -PathType Leaf)){throw "Motor de download nao encontrado: $EnginePath"}
+    Assert-ODTDownloadTool -Path $EnginePath -Name 'motor de download (yt-dlp)'
     $pending=$OutputRoot;[IO.Directory]::CreateDirectory($pending)|Out-Null
     $logRoot=Join-Path (Get-AppDataRoot) 'DownloadLogs';[IO.Directory]::CreateDirectory($logRoot)|Out-Null;$id=Get-Date -Format 'yyyyMMdd-HHmmssfff';$stdout=Join-Path $logRoot "$id.out.log";$stderr=Join-Path $logRoot "$id.err.log"
     $arguments=New-Object Collections.Generic.List[string]
@@ -223,7 +230,7 @@ function Start-ODTSpotifyResolver {
         [ValidateSet('Original','128','192','256','320')][string]$Quality='320'
     )
     $Url=ConvertTo-ODTSpotifyCanonicalUrl -Url $Url
-    if(-not(Test-Path -LiteralPath $EnginePath -PathType Leaf)){throw "Resolvedor Spotify nao encontrado: $EnginePath"}
+    Assert-ODTDownloadTool -Path $EnginePath -Name 'leitor de playlists do Spotify (spotDL)'
     [IO.Directory]::CreateDirectory($OutputRoot)|Out-Null
     $logRoot=Join-Path (Get-AppDataRoot) 'DownloadLogs';[IO.Directory]::CreateDirectory($logRoot)|Out-Null
     $id=Get-Date -Format 'yyyyMMdd-HHmmssfff';$stdout=Join-Path $logRoot "$id.spotify.out.log";$stderr=Join-Path $logRoot "$id.spotify.err.log";$saveFile=Join-Path $logRoot "$id.spotdl"
@@ -248,8 +255,8 @@ function Start-ODTSpotifySourceResolver {
         [string]$Thumbnail=''
     )
     $SpotifyUrl=ConvertTo-ODTSpotifyCanonicalUrl -Url $SpotifyUrl
-    if(-not(Test-Path -LiteralPath $SpotifyEnginePath -PathType Leaf)){throw "Resolvedor Spotify não encontrado: $SpotifyEnginePath"}
-    if(-not(Test-Path -LiteralPath $DownloadEnginePath -PathType Leaf)){throw "Motor de download não encontrado: $DownloadEnginePath"}
+    Assert-ODTDownloadTool -Path $SpotifyEnginePath -Name 'leitor de playlists do Spotify (spotDL)'
+    Assert-ODTDownloadTool -Path $DownloadEnginePath -Name 'motor de download (yt-dlp)'
     $logRoot=Join-Path (Get-AppDataRoot) 'DownloadLogs';[IO.Directory]::CreateDirectory($logRoot)|Out-Null
     $id=Get-Date -Format 'yyyyMMdd-HHmmssfff';$stdout=Join-Path $logRoot "$id.spotify-source.out.log";$stderr=Join-Path $logRoot "$id.spotify-source.err.log"
     $arguments=New-Object Collections.Generic.List[string]
@@ -292,7 +299,7 @@ function Complete-ODTSpotifySourceResolver {
 
 function Start-ODTPlaylistResolver {
     param([Parameter(Mandatory)][string]$Url,[Parameter(Mandatory)][string]$OutputRoot,[Parameter(Mandatory)][string]$EnginePath,[ValidateSet('Original','128','192','256','320')][string]$Quality='320',[switch]$SingleTrack)
-    if(-not(Test-Path -LiteralPath $EnginePath -PathType Leaf)){throw "Motor de playlist nao encontrado: $EnginePath"}
+    Assert-ODTDownloadTool -Path $EnginePath -Name 'motor de playlists (yt-dlp)'
     $logRoot=Join-Path (Get-AppDataRoot) 'DownloadLogs';[IO.Directory]::CreateDirectory($logRoot)|Out-Null;$id=Get-Date -Format 'yyyyMMdd-HHmmssfff';$stdout=Join-Path $logRoot "$id.playlist.out.log";$stderr=Join-Path $logRoot "$id.playlist.err.log"
     $resolverUrl=ConvertTo-ODTPlaylistResolverUrl -Url $Url
     $arguments=New-Object Collections.Generic.List[string];foreach($value in @('--flat-playlist','--dump-single-json','--no-warnings','--skip-download')){$arguments.Add((ConvertTo-ProcessArgument $value))};if($SingleTrack){$arguments.Add((ConvertTo-ProcessArgument '--no-playlist'))}

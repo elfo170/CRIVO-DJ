@@ -20,7 +20,8 @@ $requiredControls=@(
     'ToolkitBackupDestinationText','ToolkitCreateBackupButton','ToolkitFirstAidButton',
     'EquipmentProfileCombo','ToolkitCompatibilityButton','CompatibilityChecksGrid',
     'CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck',
-    'CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText'
+    'CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText',
+    'CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton'
 )
 # The regex is deliberately limited to XAML attributes and also catches names in templates.
 $names=@([regex]::Matches($xamlSource,'x:Name="([^"]+)"') | ForEach-Object {$_.Groups[1].Value})
@@ -57,6 +58,10 @@ $mainHeaders=@([regex]::Matches($xamlSource,'<TabItem Header="([^"]+)"') | ForEa
 if(($mainHeaders -join '|') -ne 'BAIXAR|ORGANIZAR|AUDITORIA|KIT DE FERRAMENTAS USB|PESQUISAS'){throw "Ordem das abas principais inválida: $($mainHeaders -join '|')"}
 foreach($curationContract in @('Show-CrivoConfirm -Message "Esquecer a curadoria importada?','function Show-CurationLoadWarning','ConvertTo-NormalizedSoundCloudUrl -Url $url',"-SecondaryText 'ESCOLHER OUTRO' -TertiaryText 'CANCELAR' -ReturnChoice",'$script:CurationSearchTimer.Interval=[TimeSpan]::FromMilliseconds(300)')){
     if(-not$source.Contains($curationContract)){throw "Contrato da aba Pesquisas ausente: $curationContract"}
+}
+# Vínculos com arquivos locais: seguem a organização e o desfazer, migram na importação e nunca abrem MessageBox.
+foreach($linkContract in @('Update-CurationLinksFromOperation -Operation $result.Operation','Update-CurationLinksFromUndo -Operation $operation','Sync-CurationLinksWithCuration -Curation $script:Curation','$dialog.Filter=Get-CurationAudioDialogFilter','-ConfirmText ''DESVINCULAR''','VINCULAR ARQUIVO','-OnlyNotAcquired:$onlyNotAcquired')){
+    if(-not$source.Contains($linkContract) -and -not$xamlSource.Contains($linkContract)){throw "Contrato dos vínculos de arquivos ausente: $linkContract"}
 }
 if($source -match 'urlRecusada'){throw 'A interface não pode exibir nem usar a URL recusada na importação.'}
 
