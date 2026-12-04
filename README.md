@@ -114,6 +114,8 @@ Compara a estrutura e o formato do pendrive com o equipamento escolhido. O resul
 
 Consulte o [histórico de versões](CHANGELOG.md), as [orientações para contribuir](CONTRIBUTING.md), a [política de segurança](SECURITY.md) e as [dependências de terceiros](THIRD-PARTY.md).
 
+Para gerar o instalador `.msi` (instalação por usuário, sem administrador), veja [como rodar a build](Installer/README.md).
+
 Este repositório ainda não possui uma licença pública de reutilização. Todos os direitos permanecem reservados a MANELZ0RD até a definição da licença do projeto. As dependências mantêm suas próprias licenças.
 
 ## Recursos
