@@ -178,20 +178,29 @@ function Update-CurationLinksFromOperation {
     return $changed
 }
 
-function Get-CurationLastOrganizedOperation {
-    # Id da operação na última entrada "organizado" do histórico do vínculo (vazio se nunca foi organizado).
-    param($Link)
+$script:LinkPathEvents = @('vinculado', 'organizado', 'reparado', 'desfeito')
+
+function Test-CurationLinkMovedBy {
+    # O último evento que mudou o caminho do vínculo o levou a este destino por esta operação:
+    # "organizado" com o id dela, ou "reparado" (o histórico reencontrou o arquivo) neste destino.
+    # Um vínculo que já apontava para o destino antes da organização tem "vinculado" como último evento.
+    param($Link, [string]$OperationId, [string]$Destination)
     $entries = @(Get-CurationLinkValue $Link 'historico')
     for ($i = $entries.Count - 1; $i -ge 0; $i--) {
         $entry = $entries[$i]
-        if ($entry -is [Collections.IDictionary] -and [string]$entry['evento'] -eq 'organizado') { return [string]$entry['detalhe'] }
+        if ($entry -isnot [Collections.IDictionary]) { continue }
+        $event = [string]$entry['evento']
+        if ($event -notin $script:LinkPathEvents) { continue }
+        if ($event -eq 'organizado') { return ($OperationId -and [string]$entry['detalhe'] -ceq $OperationId) }
+        if ($event -eq 'reparado') { return [string]::Equals((Get-CurationFullPath ([string]$entry['caminho'])), $Destination, [StringComparison]::OrdinalIgnoreCase) }
+        return $false
     }
-    return ''
+    return $false
 }
 
 function Update-CurationLinksFromUndo {
     # Depois de desfazer: os itens desfeitos voltam do destino para a origem. Só volta o vínculo que
-    # esta operação levou ao destino (última entrada "organizado" com o id dela); um vínculo que já
+    # esta operação levou ao destino (ou que o reparo pelo histórico levou até ele); um vínculo que já
     # apontava para o arquivo do destino antes da organização fica onde está.
     param([Parameter(Mandatory)]$Operation)
     $store = Read-CurationLinkStore
@@ -209,7 +218,7 @@ function Update-CurationLinksFromUndo {
         if (-not $source -or -not $destination -or -not $byPath.ContainsKey($destination) -or -not [IO.File]::Exists($source)) { continue }
         foreach ($trackId in $byPath[$destination]) {
             $link = $store[$trackId]
-            if (-not $operationId -or (Get-CurationLastOrganizedOperation $link) -cne $operationId) { continue }
+            if (-not (Test-CurationLinkMovedBy -Link $link -OperationId $operationId -Destination $destination)) { continue }
             $link['caminho'] = $source; $link['tamanho'] = ([IO.FileInfo]::new($source)).Length; $link['atualizadoEm'] = (Get-Date).ToString('o')
             Add-CurationLinkHistory -Link $link -Event 'desfeito' -Path $source -Detail $operationId
             $changed++
@@ -316,12 +325,12 @@ function Get-CurationHistoryLookup {
 
 function Find-CurationLinkInHistory {
     # Procura, nas organizações registradas, para onde o arquivo foi levado (mesmo SHA-256).
-    # A busca sem resultado fica guardada até o histórico mudar.
+    # Só fica guardada a busca em que o histórico não tem nenhum destino para este arquivo (ela só muda
     param([Parameter(Mandatory)][string]$Path, [string]$Hash, [Parameter(Mandatory)]$Lookup)
     if ([string]::IsNullOrWhiteSpace($Hash)) { return $null }
     $missKey = $Path + '|' + $Hash
     if ($Lookup.Misses.Contains($missKey)) { return $null }
-    $current = $Path; $found = $null
+    $current = $Path; $found = $null; $cacheable = $false
     for ($step = 0; $step -lt 20; $step++) {
         $next = $null
         if ($Lookup.Index.ContainsKey($current)) {
@@ -330,14 +339,14 @@ function Find-CurationLinkInHistory {
                 $next = $entry.Item2; break
             }
         }
-        if (-not $next -or [string]::Equals($next, $current, [StringComparison]::OrdinalIgnoreCase)) { break }
+        if (-not $next -or [string]::Equals($next, $current, [StringComparison]::OrdinalIgnoreCase)) { $cacheable = ($step -eq 0); break }
         if ([IO.File]::Exists($next)) {
             if ([string]::Equals((Get-FileHash -LiteralPath $next -Algorithm SHA256).Hash, $Hash, [StringComparison]::OrdinalIgnoreCase)) { $found = $next }
             break
         }
         $current = $next
     }
-    if (-not $found) { [void]$Lookup.Misses.Add($missKey) }
+    if (-not $found -and $cacheable) { [void]$Lookup.Misses.Add($missKey) }
     return $found
 }
 
