@@ -9,8 +9,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Installer\Build-Installer.ps
 Ao final, o script mostra o caminho do instalador e o SHA-256 dele:
 
 ```
-INSTALADOR PRONTO: <repositório>\dist\CRIVO-DJ-<versão>.msi
+INSTALADOR PRONTO: %LOCALAPPDATA%\CRIVO-DJ-Build\dist\CRIVO-DJ-<versão>.msi
 ```
+
+Para instalar, dê dois cliques no `.msi` nesse caminho, ou rode:
+
+```powershell
+msiexec /i "%LOCALAPPDATA%\CRIVO-DJ-Build\dist\CRIVO-DJ-<versão>.msi"
+```
+
+### Por que o `.msi` não sai dentro do repositório
+
+O Windows Installer recusa abrir um `.msi` por uma **junção** criada sem administrador, por exemplo uma pasta-atalho feita com `mklink /J` que aponta para dentro da pasta sincronizada. É uma proteção do Windows contra "ponto de montagem não confiável".
+
+O duplo clique termina com o erro 1620: "Este pacote de instalação não pôde ser aberto. Entre em contato com o fornecedor do aplicativo para verificar se este é um pacote válido do Windows Installer". O arquivo está correto: o bloqueio é do caminho.
+
+Por isso, a build grava o `.msi` em `%LOCALAPPDATA%\CRIVO-DJ-Build\dist`, fora do repositório e de pastas sincronizadas na nuvem. Com `-OutputFolder`, dá para escolher outra pasta. Se ela passar por uma junção ou link, o script grava no caminho real e avisa.
 
 ## O que a build faz
 
@@ -27,9 +41,9 @@ INSTALADOR PRONTO: <repositório>\dist\CRIVO-DJ-<versão>.msi
 
 Só entra no pacote o que está commitado. O padrão é `HEAD`; para empacotar outro commit, use `-Ref <commit>`.
 
-O cache da build fica em `%LOCALAPPDATA%\CRIVO-DJ-Build`, fora do git e de pastas sincronizadas na nuvem. Ele guarda a release, o WiX e a pasta do pacote. Apagar essa pasta só faz a próxima build baixar tudo de novo.
+O cache da build fica em `%LOCALAPPDATA%\CRIVO-DJ-Build`, fora do git e de pastas sincronizadas na nuvem. Ele guarda a release, o WiX, a pasta do pacote e o `.msi` (`dist\`). Apagar essa pasta só faz a próxima build baixar tudo de novo.
 
-O `.msi` e a pasta `dist\` são ignorados pelo git. Os binários nunca são commitados.
+O `.msi` e a pasta `dist\` são ignorados pelo git, caso uma build antiga ou um `-OutputFolder` deixe o `.msi` no repositório. Os binários nunca são commitados.
 
 **Requisitos:** Windows, git, runtime do .NET 6.0 ou mais novo (não precisa do SDK) e internet na primeira build. Não precisa de administrador.
 

@@ -14,12 +14,17 @@
        nada que alcance os dados do usuário).
 
     O cache (release, WiX, pasta do pacote) fica em %LOCALAPPDATA%\CRIVO-DJ-Build, fora do git.
-    O .msi sai em <repositório>\dist\CRIVO-DJ-<versão>.msi (pasta ignorada pelo git).
+    O .msi sai em %LOCALAPPDATA%\CRIVO-DJ-Build\dist\CRIVO-DJ-<versão>.msi, fora do repositório, de
+    pastas sincronizadas na nuvem e de junções. O caminho mostrado no fim é sempre o caminho real.
     Não precisa de administrador; precisa do git e do runtime do .NET 6.0 ou mais novo.
     Só entra no pacote o que está commitado em -Ref.
 
 .PARAMETER Ref
     Commit, branch ou tag do app a empacotar. Padrão: HEAD.
+
+.PARAMETER OutputFolder
+    Pasta do .msi. Padrão: %LOCALAPPDATA%\CRIVO-DJ-Build\dist. Se o caminho passar por uma junção ou
+    link, o .msi vai para o caminho real, que é o que o Windows Installer aceita abrir.
 
 .PARAMETER Version
     Só para testar a atualização por cima: força outra versão no .msi. Na build normal fica vazio e
@@ -36,8 +41,13 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $OutputFolder) { $OutputFolder = Join-Path $repo 'dist' }
 Import-Module (Join-Path $PSScriptRoot 'CrivoInstaller.psm1') -Force
+if (-not $OutputFolder) { $OutputFolder = Get-CrivoDefaultOutputFolder -CacheRoot $CacheRoot }
+$requestedOutput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFolder)
+$OutputFolder = Resolve-CrivoRealPath -Path $requestedOutput
+if ($OutputFolder -ne [IO.Path]::GetFullPath($requestedOutput)) {
+    Write-Warning "A pasta de saída passa por uma junção ou link. O .msi vai para o caminho real: $OutputFolder. O Windows Installer não abre um .msi por junção criada sem administrador (erro 1620)."
+}
 
 $git = Get-Command git -ErrorAction SilentlyContinue
 if (-not $git) { throw 'O git é necessário para montar o pacote a partir do commit.' }

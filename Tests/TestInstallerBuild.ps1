@@ -61,13 +61,34 @@ try {
     $failed = $false; try { [void](New-CrivoInstallerWxs -StageRoot $stage -Version '1.2' -OutFile (Join-Path $testRoot 'c.wxs')) } catch { $failed = $true }
     Assert-True $failed 'uma versão inválida deve parar a geração'
 
+    # Local do .msi: fora do repositório por padrão e sempre pelo caminho real. O Windows Installer recusa
+    # abrir um .msi por uma junção criada sem administrador (erro 1620 no duplo clique).
+    $cache = Join-Path $testRoot 'cache'
+    $defaultOutput = Get-CrivoDefaultOutputFolder -CacheRoot $cache
+    Assert-True ($defaultOutput -eq (Join-Path $cache 'dist')) 'o .msi deve sair no cache da build'
+    Assert-True (-not $defaultOutput.StartsWith($app, [StringComparison]::OrdinalIgnoreCase)) 'o .msi não pode sair dentro do repositório por padrão'
+    $buildScript = [IO.File]::ReadAllText((Join-Path $app 'Installer\Build-Installer.ps1'))
+    Assert-True ($buildScript.Contains('Get-CrivoDefaultOutputFolder -CacheRoot $CacheRoot') -and $buildScript.Contains('Resolve-CrivoRealPath -Path')) 'a build deve usar a pasta padrão e o caminho real'
+    $real = Join-Path $testRoot 'real'
+    [IO.Directory]::CreateDirectory((Join-Path $real 'dist')) | Out-Null
+    $junction = Join-Path $testRoot 'atalho com espaço'
+    New-Item -ItemType Junction -Path $junction -Target $real | Out-Null
+    Assert-True ((Resolve-CrivoRealPath -Path (Join-Path $junction 'dist\CRIVO-DJ.msi')) -eq (Join-Path $real 'dist\CRIVO-DJ.msi')) 'um caminho por junção deve virar o caminho real'
+    Assert-True ((Resolve-CrivoRealPath -Path (Join-Path $junction 'nova\pasta')) -eq (Join-Path $real 'nova\pasta')) 'uma pasta ainda inexistente atrás da junção também deve virar o caminho real'
+    Assert-True ((Resolve-CrivoRealPath -Path $junction) -eq $real) 'a própria junção deve virar o caminho real'
+    Assert-True ((Resolve-CrivoRealPath -Path (Join-Path $real 'dist')) -eq (Join-Path $real 'dist')) 'um caminho sem junção não muda'
+    [IO.Directory]::Delete($junction)
+
     # O pacote e os binários nunca vão para o git.
     $ignore = [IO.File]::ReadAllText((Join-Path $app '.gitignore'))
     foreach ($pattern in @('*.msi', '*.wixpdb', 'dist/', 'Tools/yt-dlp.exe', 'Tools/ODT-RekordboxDirect/', 'lib/*.dll')) { Assert-True ($ignore.Contains($pattern)) "o .gitignore deve ignorar $pattern" }
     $required = @($constants.RequiredFiles)
     foreach ($binary in @('Tools\yt-dlp.exe', 'Tools\spotdl.exe', 'Tools\ffmpeg.exe', 'lib\TagLibSharp.dll', 'lib\Chromaprint\fpcalc.exe', 'Tools\ODT-RekordboxDirect\ODT-RekordboxDirect.exe')) { Assert-True ($required -contains $binary) "o pacote deve exigir $binary" }
 
-    Write-Output "INSTALADOR OK: versão $version, por usuário, atualização por cima, ids estáveis e dados do usuário fora do pacote"
+    Write-Output "INSTALADOR OK: versão $version, por usuário, atualização por cima, ids estáveis, .msi fora do repositório pelo caminho real e dados do usuário fora do pacote"
 } finally {
+    # Remove a junção sozinha antes da pasta, para não apagar nada pelo link.
+    $leftover = Join-Path $testRoot 'atalho com espaço'
+    if (Test-Path -LiteralPath $leftover) { [IO.Directory]::Delete($leftover) }
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }

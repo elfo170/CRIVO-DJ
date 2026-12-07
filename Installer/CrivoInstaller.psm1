@@ -337,4 +337,40 @@ function Test-CrivoMsi {
     return [pscustomobject]@{ Files = $names.Count; Version = $Version }
 }
 
-Export-ModuleMember -Function Get-CrivoInstallerConstants, Get-CrivoAppVersion, Test-CrivoMsiVersion, Get-CrivoFileHash, Get-CrivoReleaseArchive, Get-CrivoWixTool, New-CrivoInstallerStage, New-CrivoInstallerWxs, Invoke-CrivoWixBuild, Test-CrivoMsi
+function Get-CrivoDefaultOutputFolder {
+    # O .msi sai no cache da build, fora do repositório: assim ele não fica numa pasta sincronizada
+    # na nuvem nem atrás de uma junção que o usuário use para chegar ao repositório.
+    param([Parameter(Mandatory)][string]$CacheRoot)
+    return (Join-Path $CacheRoot 'dist')
+}
+
+function Resolve-CrivoRealPath {
+    # Troca as junções e os links simbólicos do caminho pelo destino real. O Windows Installer recusa
+    # abrir um .msi por uma junção criada sem administrador ("ponto de montagem não confiável"): o
+    # duplo clique termina no erro 1620, "Este pacote de instalação não pôde ser aberto".
+    param([Parameter(Mandatory)][string]$Path)
+    $full = [IO.Path]::GetFullPath($Path)
+    for ($round = 0; $round -lt 32; $round++) {
+        $changed = $false
+        $current = $full
+        while ($current) {
+            $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item -and @('Junction', 'SymbolicLink') -contains [string]$item.LinkType) {
+                $target = [string]@($item.Target)[0]
+                if ($target.StartsWith('\??\')) { $target = $target.Substring(4) }
+                if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path (Split-Path -Parent $current) $target }
+                $rest = $full.Substring($current.Length).TrimStart('\')
+                $full = [IO.Path]::GetFullPath($(if ($rest) { Join-Path $target $rest } else { $target }))
+                $changed = $true
+                break
+            }
+            $parent = Split-Path -Parent $current
+            if (-not $parent -or $parent -eq $current) { break }
+            $current = $parent
+        }
+        if (-not $changed) { return $full }
+    }
+    throw 'O caminho de saída tem junções ou links em ciclo.'
+}
+
+Export-ModuleMember -Function Get-CrivoInstallerConstants, Get-CrivoAppVersion, Test-CrivoMsiVersion, Get-CrivoFileHash, Get-CrivoReleaseArchive, Get-CrivoWixTool, New-CrivoInstallerStage, New-CrivoInstallerWxs, Invoke-CrivoWixBuild, Test-CrivoMsi, Get-CrivoDefaultOutputFolder, Resolve-CrivoRealPath
