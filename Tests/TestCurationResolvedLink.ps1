@@ -29,6 +29,29 @@ function Wait-Resolution {
     }
     throw 'FALHOU: a resolução não terminou no tempo do teste'
 }
+function Get-TestDescendants {
+    # Filhos, netos etc. de um processo, como o processo Python que o yt-dlp.exe abre.
+    param([int]$RootId)
+    $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId)
+    $found = [Collections.Generic.List[int]]::new(); $queue = [Collections.Generic.Queue[int]]::new(); $queue.Enqueue($RootId)
+    while ($queue.Count) {
+        $current = $queue.Dequeue()
+        foreach ($item in $all) { $id = [int]$item.ProcessId; if ([int]$item.ParentProcessId -eq $current -and $id -ne $current -and -not $found.Contains($id)) { $found.Add($id); $queue.Enqueue($id) } }
+    }
+    return ,$found.ToArray()
+}
+function Wait-TestDescendants {
+    # Espera o motor falso abrir cmd → ping (dois níveis), como o yt-dlp real abre o processo da consulta.
+    param([int]$RootId, [int]$Count = 2)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt 10) {
+        $ids = Get-TestDescendants -RootId $RootId
+        if ($ids.Count -ge $Count) { return ,$ids }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'FALHOU: o motor falso não abriu os processos filhos'
+}
+function Test-AnyAlive { param([int[]]$Ids) return [bool]@($Ids | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) }).Count }
 function Import-TestBackup {
     # Mesmo caminho da importação (converter e gravar curadoria.json), a partir do backup em memória.
     param($Backup)
@@ -61,6 +84,25 @@ try {
     Assert-True ((ConvertTo-SoundCloudApiTrackUrl -Urn $U2) -eq 'https://api.soundcloud.com/tracks/1002') 'o URN vira o endereço da API que o yt-dlp entende'
     Assert-True ($null -eq (ConvertTo-SoundCloudApiTrackUrl -Urn 'soundcloud:playlists:1')) 'URN que não é de faixa não vira endereço'
     Assert-True ($null -eq (ConvertTo-SoundCloudApiTrackUrl -Urn '')) 'URN vazio não vira endereço'
+
+    # URN estrito: nada de "\n" no fim nem dígitos Unicode (aqui, árabe-índicos ١٢), em todos os pontos de entrada.
+    $arabicDigits = 'soundcloud:tracks:' + [string][char]0x0661 + [string][char]0x0662
+    $badUrns = [ordered]@{ 'LF no fim' = "soundcloud:tracks:1002`n"; 'CRLF no fim' = "soundcloud:tracks:1002`r`n"; 'dígitos árabe-índicos' = $arabicDigits; 'maiúscula' = 'SoundCloud:tracks:1002'; 'espaço antes' = ' soundcloud:tracks:1002' }
+    foreach ($case in $badUrns.Keys) {
+        $badUrn = $badUrns[$case]
+        Assert-True ($null -eq (ConvertTo-SoundCloudApiTrackUrl -Urn $badUrn)) "URN com $case não vira endereço"
+        Assert-True ($null -eq (Get-CurationTrackUrn -Track ([pscustomobject]@{ fontes = @([pscustomobject]@{ urn = $badUrn }) }))) "URN com $case não é lido da faixa"
+        Assert-True ($null -eq (Get-CurationEffectiveLink -Track ([pscustomobject]@{ Url = $null; Urn = $badUrn })).Origem) "linha com URN com $case não tem link efetivo"
+        $failed = $null
+        try { [void](Save-CurationResolvedLink -Urn $badUrn -Url $resolvedUrl) } catch { $failed = $_.Exception }
+        Assert-True ($null -ne $failed -and -not (Test-Path -LiteralPath $cachePath)) "o cache recusa URN com $case"
+        $failed = $null
+        try { [void](Start-CurationLinkResolution -Urn $badUrn -EnginePath (Join-Path $engines 'nao-existe.cmd')) } catch { $failed = $_.Exception }
+        Assert-True ($null -ne $failed -and $failed -isnot [IO.FileNotFoundException]) "a consulta recusa URN com $case antes de procurar o yt-dlp"
+    }
+    Assert-True ((Get-CurationTrackUrn -Track ([pscustomobject]@{ fontes = @([pscustomobject]@{ urn = $U2 }) })) -eq $U2) 'URN correto continua aceito'
+    $readTimeout = 'ERROR: [soundcloud] 1002: Unable to download JSON metadata: HTTPSConnectionPool(host=''api-v2.soundcloud.com'', port=443): Read timed out. (read timeout=15)'
+    Assert-True ((Get-CurationLinkResolutionStatus -ExitCode 1 -Output '' -ErrorText $readTimeout).Status -eq 'tempo_esgotado') 'tempo de rede do yt-dlp estourado conta como tempo esgotado, não sem internet'
 
     # 1. Com URL do CuePoint: o link efetivo é ela, e nada é consultado.
     $backup = Read-CuePointBackup -Path $fixture
@@ -124,16 +166,53 @@ try {
     $result = Wait-Resolution -Job (Start-CurationLinkResolution -Urn $U2 -EnginePath $engine)
     Assert-True ($result.Status -eq 'falhou' -and -not (Test-Path -LiteralPath $cachePath)) 'resposta que não é link de faixa é recusada e não entra no cache'
 
-    # 3e. Tempo esgotado: o processo é encerrado e a falha é informada.
-    $engine = New-FakeEngine -Name 'lenta' -Lines @('ping -n 8 127.0.0.1 >nul', "echo $resolvedUrl")
+    # 3e. Tempo esgotado: a árvore inteira da consulta é encerrada, a pasta temporária some e a falha é informada.
+    # O motor falso abre cmd → ping, como o yt-dlp.exe (PyInstaller) abre o processo Python que faz a consulta.
+    $engine = New-FakeEngine -Name 'lenta' -Lines @('cmd /d /c ping -n 8 127.0.0.1 >nul', "echo $resolvedUrl", 'exit /b 0')
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $job = Start-CurationLinkResolution -Urn $U2 -EnginePath $engine -TimeoutSeconds 1
     Assert-True ($null -eq (Complete-CurationLinkResolution -Job $job)) 'enquanto roda, a consulta devolve nada (a interface segue livre)'
+    $descendants = Wait-TestDescendants -RootId $job.Process.Id
+    Assert-True (Test-Path -LiteralPath $job.Folder) 'a pasta temporária existe enquanto a consulta roda'
     $result = Wait-Resolution -Job $job
     $clock.Stop()
-    Assert-True ($result.Status -eq 'tempo_esgotado' -and $result.Message -match 'demorou' -and $clock.Elapsed.TotalSeconds -lt 6) 'tempo esgotado encerra a consulta'
+    Assert-True ($result.Status -eq 'tempo_esgotado' -and $result.Message -match 'demorou' -and $clock.Elapsed.TotalSeconds -lt 7) 'tempo esgotado encerra a consulta antes de o motor terminar'
     Assert-True ($job.Process.HasExited) 'o processo da consulta não fica rodando'
+    Assert-True (-not (Test-AnyAlive -Ids $descendants)) "nenhum processo filho ou neto da consulta fica rodando ($($descendants.Count) conferidos)"
+    Assert-True (-not (Test-Path -LiteralPath $job.Folder)) 'a pasta temporária é apagada no tempo esgotado'
     Assert-True (-not (Test-Path -LiteralPath $cachePath)) 'tempo esgotado não entra no cache'
+
+    # 3f. Janela fechando no meio da consulta (Stop-CurationLinkResolution): mesma limpeza, sem esperar o tempo.
+    $job = Start-CurationLinkResolution -Urn $U2 -EnginePath $engine -TimeoutSeconds 60
+    $descendants = Wait-TestDescendants -RootId $job.Process.Id
+    Assert-True (Stop-CurationLinkResolution -Job $job) 'interromper a consulta informa que tudo foi limpo'
+    Assert-True ($job.Process.HasExited -and -not (Test-AnyAlive -Ids $descendants) -and -not (Test-Path -LiteralPath $job.Folder)) 'interromper encerra a árvore inteira e apaga a pasta'
+    Assert-True (Stop-CurationLinkResolution -Job $job) 'interromper de novo uma consulta já encerrada não falha'
+    Start-Sleep -Milliseconds 500
+    Assert-True (-not (Test-Path -LiteralPath $cachePath)) 'consulta interrompida não entra no cache'
+
+    # 3g. Ao abrir o app: só pastas crivo-link-<guid> antigas no %TEMP% são apagadas.
+    $temp = [IO.Path]::GetTempPath()
+    $leftovers = [ordered]@{}
+    foreach ($kind in @('antiga', 'recente', 'nome-diferente', 'com-subpasta')) {
+        $name = 'crivo-link-' + [guid]::NewGuid().ToString('N')
+        if ($kind -eq 'nome-diferente') { $name += '-outra' }
+        $folder = Join-Path $temp $name
+        [IO.Directory]::CreateDirectory($folder) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $folder 'out.txt'), 'x')
+        if ($kind -eq 'com-subpasta') { [IO.Directory]::CreateDirectory((Join-Path $folder 'sub')) | Out-Null }
+        if ($kind -ne 'recente') { [IO.Directory]::SetLastWriteTime($folder, (Get-Date).AddHours(-2)) }
+        $leftovers[$kind] = $folder
+    }
+    try {
+        Assert-True ((Clear-CurationLinkResolverLeftovers) -ge 1) 'a limpeza informa as pastas apagadas'
+        Assert-True (-not (Test-Path -LiteralPath $leftovers['antiga'])) 'pasta de consulta antiga é apagada'
+        Assert-True (Test-Path -LiteralPath $leftovers['recente']) 'pasta recente (consulta de outra janela) é mantida'
+        Assert-True (Test-Path -LiteralPath $leftovers['nome-diferente']) 'pasta com outro nome é mantida'
+        Assert-True (Test-Path -LiteralPath (Join-Path $leftovers['com-subpasta'] 'sub')) 'pasta com conteúdo que o CRIVO não cria é mantida'
+    } finally {
+        foreach ($folder in $leftovers.Values) { if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue } }
+    }
 
     # 4. Sucesso: só consulta (nada baixado), resposta normalizada e guardada no cache.
     $engine = New-FakeEngine -Name 'ok' -Lines @('echo https://www.soundcloud.com/artista-sintetico/faixa-dois-resolvida?in=x', 'exit /b 0')
@@ -185,7 +264,7 @@ try {
     [void](Save-CurationResolvedLink -Urn $U2 -Url $resolvedUrl)
     Assert-True ((Get-CurationResolvedLinks)[$U2] -eq $resolvedUrl) 'o cache é regravado depois de ilegível'
 
-    Write-Output 'CURADORIA LINK RESOLVIDO OK: com URL, só URN, sem link, yt-dlp ausente, apagada/privada, sem internet, tempo esgotado, cache, reimportação sem link e com link'
+    Write-Output 'CURADORIA LINK RESOLVIDO OK: com URL, só URN, sem link, yt-dlp ausente, apagada/privada, sem internet, tempo esgotado e janela fechando (árvore de processos e pasta), limpeza ao abrir, URN estrito, cache, reimportação sem link e com link'
 } finally {
     Remove-Item Env:ODT_DATA_ROOT -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue }
