@@ -12,11 +12,13 @@ Ao final, o script mostra o caminho do instalador e o SHA-256 dele:
 INSTALADOR PRONTO: %LOCALAPPDATA%\CRIVO-DJ-Build\dist\CRIVO-DJ-<versão>.msi
 ```
 
-Para instalar, dê dois cliques no `.msi` nesse caminho, ou rode:
+Para instalar, dê dois cliques no `.msi` nesse caminho, ou rode no PowerShell:
 
 ```powershell
-msiexec /i "%LOCALAPPDATA%\CRIVO-DJ-Build\dist\CRIVO-DJ-<versão>.msi"
+msiexec /i "$env:LOCALAPPDATA\CRIVO-DJ-Build\dist\CRIVO-DJ-<versão>.msi"
 ```
+
+A pasta `AppData` é oculta no Explorer. Para chegar ao `.msi`, cole `%LOCALAPPDATA%\CRIVO-DJ-Build\dist` na barra de endereço do Explorer e tecle Enter.
 
 ### Por que o `.msi` não sai dentro do repositório
 
