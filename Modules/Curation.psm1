@@ -197,6 +197,65 @@ function Get-CurationTrackUrl {
     return $null
 }
 
+# --- Link efetivo da faixa ----------------------------------------------------------------
+# Contorno temporário: o CuePoint do celular (MediaSession) pode gravar a faixa só com o URN, sem
+# soundcloud_url. O CRIVO descobre o link pelo yt-dlp quando o usuário pede (CurationLinkResolver) e
+# guarda o resultado em Curadoria\links-resolvidos.json, um dado do CRIVO fora do curadoria.json, que
+# é reescrito a cada importação. Continua útil depois da correção no CuePoint, para as faixas antigas
+# gravadas sem link. O backup do CuePoint continua só para leitura.
+
+# \A e \z (não ^ e $) para recusar um "\n" no fim; [0-9] (não \d) para recusar dígitos Unicode.
+$script:SoundCloudUrnPattern = '\Asoundcloud:tracks:([0-9]+)\z'
+
+function Get-CurationTrackUrn {
+    # URN de faixa do SoundCloud (soundcloud:tracks:<número>) de fontes, ou $null.
+    param($Track)
+    foreach ($fonte in @(Get-CurationField $Track 'fontes')) {
+        if ($null -eq $fonte) { continue }
+        $urn = [string](Get-CurationField $fonte 'urn')
+        if ($urn -cmatch $script:SoundCloudUrnPattern) { return $urn }
+    }
+    return $null
+}
+
+function ConvertTo-SoundCloudApiTrackUrl {
+    # soundcloud:tracks:123 → https://api.soundcloud.com/tracks/123 (endereço que o yt-dlp entende).
+    param([AllowNull()][AllowEmptyString()][string]$Urn)
+    if ($Urn -cmatch $script:SoundCloudUrnPattern) { return "https://api.soundcloud.com/tracks/$($Matches[1])" }
+    return $null
+}
+
+function Get-CurationEffectiveLink {
+    # Ponto único do "link efetivo da faixa" (ABRIR NO NAVEGADOR agora, download depois):
+    #   1. a URL do CuePoint (fontes.url) sempre vence;
+    #   2. sem ela, a URL resolvida pelo CRIVO para o URN (vale só enquanto soundcloud_url estiver vazio);
+    #   3. sem as duas, o endereço derivado do URN, que serve só para download (não abre no navegador).
+    # Track: a faixa da curadoria (com fontes) ou a linha da tabela (com Url e Urn).
+    # ResolvedLinks: dicionário URN → URL (Get-CurationResolvedLinks); pode ser $null.
+    param($Track, $ResolvedLinks = $null)
+    $url = $null; $urn = $null
+    if ($null -ne (Get-CurationField $Track 'fontes')) {
+        $url = Get-CurationTrackUrl -Track $Track
+        $urn = Get-CurationTrackUrn -Track $Track
+    } elseif ($null -ne $Track) {
+        $candidate = [string](Get-CurationField $Track 'Url')
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-CurationCanonicalUrl -Url $candidate)) { $url = $candidate }
+        $candidateUrn = [string](Get-CurationField $Track 'Urn')
+        if ($candidateUrn -cmatch $script:SoundCloudUrnPattern) { $urn = $candidateUrn }
+    }
+    $origin = $null; $downloadUrl = $null
+    if ($null -ne $url) { $origin = 'cuepoint' }
+    elseif ($null -ne $urn) {
+        $resolved = $null
+        # O indexador devolve $null para chave ausente (Hashtable e Dictionary genérico).
+        if ($null -ne $ResolvedLinks -and $ResolvedLinks -is [Collections.IDictionary]) { $resolved = [string]$ResolvedLinks[$urn] }
+        if (-not [string]::IsNullOrWhiteSpace($resolved) -and (Test-CurationCanonicalUrl -Url $resolved)) { $url = $resolved; $origin = 'resolvida' }
+        else { $downloadUrl = ConvertTo-SoundCloudApiTrackUrl -Urn $urn; $origin = 'urn' }
+    }
+    if ($null -ne $url) { $downloadUrl = $url }
+    return [pscustomobject]@{ Url = $url; DownloadUrl = $downloadUrl; Urn = $urn; Origem = $origin }
+}
+
 function Get-CurationSafeCoverUrl {
     # A capa só é exibida a partir de um endereço https:// absoluto, sem usuário nem senha na URL.
     # Caminho de rede (UNC), file:, http: e endereço relativo viram "sem capa": exibir uma linha nunca
@@ -243,6 +302,8 @@ function Get-CurationIndex {
             if ($candidate -cmatch $canonicalPattern) { if (-not ($script:SoundCloudReservedRoots -ccontains $Matches[1] -or $script:SoundCloudReservedSubpaths -ccontains $Matches[2])) { $url = $candidate; break } }
             elseif (Test-CurationCanonicalUrl -Url $candidate) { $url = $candidate; break }
         }
+        $urn = $null
+        foreach ($fonte in @($track.fontes)) { if ($null -ne $fonte -and [string]$fonte.urn -cmatch $script:SoundCloudUrnPattern) { $urn = [string]$fonte.urn; break } }
         # Mesma regra de Get-CurationSafeCoverUrl, sem uma chamada de função por faixa.
         $cover = $null; $coverText = [string]$track.capa; $coverUri = $null
         if (-not [string]::IsNullOrWhiteSpace($coverText) -and [Uri]::TryCreate($coverText.Trim(), [UriKind]::Absolute, [ref]$coverUri) -and $coverUri.Scheme -ceq 'https' -and -not $coverUri.IsFile -and -not $coverUri.IsUnc -and -not [string]::IsNullOrEmpty($coverUri.Host) -and [string]::IsNullOrEmpty($coverUri.UserInfo)) { $cover = $coverUri.AbsoluteUri }
@@ -250,7 +311,7 @@ function Get-CurationIndex {
         foreach ($conflict in @($track.conflitos)) { if ($null -ne $conflict) { $hasConflicts = $true; break } }
         $title = [string]$track.titulo; $artist = [string]$track.artista
         if (-not $tracks.ContainsKey($trackId)) { $trackOrder.Add($trackId) }
-        $tracks[$trackId] = [pscustomobject]@{ Id = $trackId; Titulo = $title; Artista = $artist; SearchText = "$title $artist"; Capa = $cover; Url = $url; Provisoria = [bool]$track.provisoria; HasConflicts = $hasConflicts }
+        $tracks[$trackId] = [pscustomobject]@{ Id = $trackId; Titulo = $title; Artista = $artist; SearchText = "$title $artist"; Capa = $cover; Url = $url; Urn = $urn; Provisoria = [bool]$track.provisoria; HasConflicts = $hasConflicts }
     }
     # Decisões por pesquisa e por faixa; classificações (só de categorias existentes) por "pesquisa|faixa".
     $decisionsByResearch = [Collections.Generic.Dictionary[string,object]]::new($ordinal)
@@ -307,6 +368,7 @@ function ConvertTo-CurationViewEntries {
             Decisao = $item.Text
             DecisaoEm = $item.DecidedAt
             Url = $info.Url
+            Urn = $info.Urn
             Aquisicao = ''
         }
         $entries[$i] = [pscustomobject]@{ Row = $row; Tab = $item.Tab; CategorySets = $item.Sets; SearchText = $info.SearchText }
@@ -497,4 +559,4 @@ function Get-CurationCategoryList {
     return ,$sorted
 }
 
-Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration, Get-CurationResearchSummary, Get-CurationResearchTracks, Get-CurationAllTracks, Get-CurationCategoryList, Get-CurationTrackUrl, Get-CurationSafeCoverUrl
+Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration, Get-CurationResearchSummary, Get-CurationResearchTracks, Get-CurationAllTracks, Get-CurationCategoryList, Get-CurationTrackUrl, Get-CurationSafeCoverUrl, Get-CurationTrackUrn, ConvertTo-SoundCloudApiTrackUrl, Get-CurationEffectiveLink

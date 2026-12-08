@@ -142,6 +142,7 @@ foreach ($module in @('Common','Metadata','Scanner','Duplicates','History','Orga
     Import-Module (Join-Path $AppRoot "Modules\$module.psm1") -Force
 }
 Import-Module (Join-Path $AppRoot 'Modules\CurationLinks.psm1') -Force
+Import-Module (Join-Path $AppRoot 'Modules\CurationLinkResolver.psm1') -Force
 Import-Module (Join-Path $AppRoot 'Modules\Common.psm1') -Force
 
 $script:AppVersion = '0.9.9'
@@ -177,6 +178,9 @@ $script:DownloadStartRequested = $false
 $script:CustomPlaylistName = 'CRIVO DJ — Organizado'
 $script:Curation = $null
 $script:CurationLoadError = $null
+$script:CurationLinkJob = $null
+# Pastas temporárias de consultas de link que sobraram de uma sessão fechada à força.
+try { $leftoverLinkFolders = Clear-CurationLinkResolverLeftovers; if ($leftoverLinkFolders -gt 0) { Write-AppLog -Message "Limpeza: $leftoverLinkFolders pasta(s) temporária(s) de busca de link removida(s)." } } catch {}
 $script:CurationLoadWarningShown = $false
 $script:CurationSearchTimer = $null
 $script:CurationAcquisition = $null
@@ -1700,9 +1704,12 @@ function Get-CurationSelectedTab {
 
 function Update-CurationOpenButton {
     $row=$CurationTracksGrid.SelectedItem
+    # Ativo com a URL do CuePoint ou, na falta dela, com o URN (o link é descoberto ao clicar).
     $hasUrl=($null -ne $row -and -not[string]::IsNullOrWhiteSpace([string]$row.Url))
-    $CurationOpenButton.IsEnabled=$hasUrl
-    $CurationOpenButton.ToolTip=if($hasUrl){'Abre no navegador o link da faixa no SoundCloud.'}elseif($null -ne $row){'Esta música não tem um link de faixa do SoundCloud para abrir.'}else{'Selecione uma música na lista.'}
+    $hasUrn=($null -ne $row -and -not[string]::IsNullOrWhiteSpace([string]$row.Urn))
+    $busy=($null -ne $script:CurationLinkJob)
+    $CurationOpenButton.IsEnabled=(($hasUrl -or $hasUrn) -and -not$busy)
+    $CurationOpenButton.ToolTip=if($busy){'Buscando o link da faixa no SoundCloud…'}elseif($hasUrl){'Abre no navegador o link da faixa no SoundCloud.'}elseif($hasUrn){'Descobre o link da faixa no SoundCloud e abre no navegador.'}elseif($null -ne $row){'Esta música não tem um link de faixa do SoundCloud para abrir.'}else{'Selecione uma música na lista.'}
     Update-CurationLinkButtons
 }
 
@@ -1942,12 +1949,53 @@ function Invoke-CurationForget {
     return $true
 }
 
-function Open-CurationTrackInBrowser {
-    $row=$CurationTracksGrid.SelectedItem;if($null -eq $row){return}
+function Open-CurationUrlInBrowser {
+    param([string]$url,[string]$TrackId)
     # Só a URL normalizada de faixa; a URL recusada na importação nunca chega aqui.
-    $url=[string]$row.Url
     if([string]::IsNullOrWhiteSpace($url) -or (ConvertTo-NormalizedSoundCloudUrl -Url $url) -cne $url){Show-Message 'Esta música não tem um link de faixa do SoundCloud que o CRIVO possa abrir.' 'Abrir no navegador';return}
-    try{Start-Process -FilePath $url|Out-Null}catch{Write-AppLog -Message "Não foi possível abrir no navegador a faixa $([string]$row.FaixaId)." -Level WARN;Show-Message 'Não foi possível abrir o navegador padrão.' 'Abrir no navegador'}
+    try{Start-Process -FilePath $url|Out-Null}catch{Write-AppLog -Message "Não foi possível abrir no navegador a faixa $TrackId." -Level WARN;Show-Message 'Não foi possível abrir o navegador padrão.' 'Abrir no navegador'}
+}
+
+function Open-CurationTrackInBrowser {
+    $row=$CurationTracksGrid.SelectedItem;if($null -eq $row -or $null -ne $script:CurationLinkJob){return}
+    $trackId=[string]$row.FaixaId
+    # Link efetivo: URL do CuePoint; sem ela, a já resolvida pelo CRIVO para o URN (cache).
+    $resolved=$null;try{$resolved=Get-CurationResolvedLinks}catch{$resolved=$null}
+    $link=Get-CurationEffectiveLink -Track $row -ResolvedLinks $resolved
+    if($link.Url){Open-CurationUrlInBrowser -Url $link.Url -TrackId $trackId;return}
+    if($link.Origem -ne 'urn'){Show-Message 'Esta música não tem um link de faixa do SoundCloud que o CRIVO possa abrir.' 'Abrir no navegador';return}
+    # Contorno temporário (faixa do celular sem link): uma consulta ao SoundCloud pelo yt-dlp, só neste clique.
+    try{$script:CurationLinkJob=Start-CurationLinkResolution -Urn $link.Urn -EnginePath (Get-ODTDownloaderPath) -TimeoutSeconds 30}
+    catch [IO.FileNotFoundException]{Write-AppLog -Message "Link da faixa $trackId não resolvido: yt-dlp ausente." -Level WARN;Show-Message $_.Exception.Message 'Abrir no navegador';return}
+    catch{Write-AppLog -Message "Link da faixa $trackId não resolvido: a consulta não pôde ser iniciada." -Level WARN;Show-Message 'Não foi possível iniciar a busca do link desta faixa no SoundCloud.' 'Abrir no navegador';return}
+    $script:CurationLinkJob|Add-Member NoteProperty TrackId $trackId -Force
+    $CurationOpenButton.Content='BUSCANDO LINK…'
+    Update-CurationOpenButton
+    $StatusText.Text='PESQUISAS • BUSCANDO O LINK DA FAIXA NO SOUNDCLOUD'
+    $script:CurationLinkTimer.Start()
+}
+
+function Complete-CurationLinkJob {
+    $job=$script:CurationLinkJob;if($null -eq $job){$script:CurationLinkTimer.Stop();return}
+    $result=$null
+    try{$result=Complete-CurationLinkResolution -Job $job}
+    catch{$result=[pscustomobject]@{Status='falhou';Url=$null;Message='Não foi possível descobrir o link desta faixa no SoundCloud. Tente de novo mais tarde.'}}
+    if($null -eq $result){return}
+    $script:CurationLinkTimer.Stop();$script:CurationLinkJob=$null
+    $CurationOpenButton.Content='ABRIR NO NAVEGADOR'
+    Update-CurationOpenButton;Update-ContextInformation
+    # Só o id da faixa e o resultado no log: nada de URL nem caminho.
+    if($result.Status -eq 'ok'){Write-AppLog -Message "Link da faixa $([string]$job.TrackId) resolvido pelo SoundCloud.";Open-CurationUrlInBrowser -Url ([string]$result.Url) -TrackId ([string]$job.TrackId);return}
+    Write-AppLog -Message "Link da faixa $([string]$job.TrackId) não resolvido: $($result.Status)." -Level WARN
+    Show-Message ([string]$result.Message) 'Abrir no navegador'
+}
+
+function Stop-CurationLinkJob {
+    # Janela fechando: encerra a consulta em andamento (o yt-dlp e os processos que ele abriu) e apaga a pasta temporária.
+    $job=$script:CurationLinkJob;if($null -eq $job){return}
+    $script:CurationLinkTimer.Stop();$script:CurationLinkJob=$null
+    try{if(-not(Stop-CurationLinkResolution -Job $job)){Write-AppLog -Message "Busca do link da faixa $([string]$job.TrackId) interrompida, mas algo da consulta não pôde ser limpo." -Level WARN}}
+    catch{Write-AppLog -Message "Busca do link da faixa $([string]$job.TrackId) não pôde ser interrompida." -Level WARN}
 }
 
 $ChooseFolderButton.Add_Click({
@@ -1998,6 +2046,11 @@ $script:CurationSearchTimer.Add_Tick({Update-CurationTracksView})
 $CurationSearchText.Add_TextChanged({$script:CurationSearchTimer.Stop();$script:CurationSearchTimer.Start()})
 $CurationTracksGrid.Add_SelectionChanged({Update-CurationOpenButton})
 $CurationOpenButton.Add_Click({Open-CurationTrackInBrowser})
+# Acompanha a busca do link (faixa sem URL) sem travar a janela.
+$script:CurationLinkTimer=New-Object Windows.Threading.DispatcherTimer
+$script:CurationLinkTimer.Interval=[TimeSpan]::FromMilliseconds(300)
+$script:CurationLinkTimer.Add_Tick({Complete-CurationLinkJob})
+$window.Add_Closing({Stop-CurationLinkJob})
 $CurationOnlyNotAcquiredCheck.Add_Click({Update-CurationTracksView})
 $CurationLinkButton.Add_Click({[void](Invoke-CurationLinkFile)})
 $CurationUnlinkButton.Add_Click({[void](Invoke-CurationUnlink)})
@@ -2281,7 +2334,15 @@ if ($ValidateOnly) {
             if($script:CurationSearchTimer.IsEnabled -or $CurationTracksGrid.Items.Count -lt 1 -or @($CurationTracksGrid.Items|Where-Object{[string]$_.Titulo -eq $firstTitle}).Count -lt 1){throw 'A busca da aba Pesquisas não encontrou a música pelo título.'}
             $CurationSearchText.Text='';Update-CurationTracksView
             if($CurationOpenButton.IsEnabled){throw 'ABRIR NO NAVEGADOR não pode ficar ativo sem uma música selecionada.'}
-            $CurationTracksGrid.SelectedIndex=0;if($CurationOpenButton.IsEnabled -ne (-not[string]::IsNullOrWhiteSpace([string]$CurationTracksGrid.SelectedItem.Url))){throw 'ABRIR NO NAVEGADOR deve depender da URL normalizada da música.'}
+            $CurationTracksGrid.SelectedIndex=0;$selectedOpenRow=$CurationTracksGrid.SelectedItem;if($CurationOpenButton.IsEnabled -ne (-not[string]::IsNullOrWhiteSpace([string]$selectedOpenRow.Url) -or -not[string]::IsNullOrWhiteSpace([string]$selectedOpenRow.Urn))){throw 'ABRIR NO NAVEGADOR deve depender da URL normalizada ou do URN da música.'}
+            # Provisória sem URL e sem URN continua sem botão; com URN e sem URL, o botão fica ativo.
+            foreach($openRow in @($CurationTracksGrid.Items)){$CurationTracksGrid.SelectedItem=$openRow;$openExpected=(-not[string]::IsNullOrWhiteSpace([string]$openRow.Url) -or -not[string]::IsNullOrWhiteSpace([string]$openRow.Urn));if($CurationOpenButton.IsEnabled -ne $openExpected){throw "ABRIR NO NAVEGADOR ficou errado para a faixa $([string]$openRow.FaixaId)."}};$CurationTracksGrid.SelectedIndex=0
+            # Fechar a janela no meio de uma busca de link encerra o motor e os processos que ele abriu, e apaga a pasta temporária.
+            $closeEngine=Join-Path $curationValidationRoot 'motor-lento.cmd';[IO.File]::WriteAllText($closeEngine,"@echo off`r`nping -n 30 127.0.0.1 >nul`r`n",[Text.Encoding]::ASCII)
+            $script:CurationLinkJob=Start-CurationLinkResolution -Urn 'soundcloud:tracks:1' -EnginePath $closeEngine -TimeoutSeconds 60;$closeJob=$script:CurationLinkJob
+            $closeDeadline=(Get-Date).AddSeconds(10);$closeChildren=@();while((Get-Date) -lt $closeDeadline -and -not$closeChildren.Count){$closeChildren=@(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$([int]$closeJob.Process.Id)"|ForEach-Object{[int]$_.ProcessId});if(-not$closeChildren.Count){Start-Sleep -Milliseconds 100}}
+            Stop-CurationLinkJob
+            if($null -ne $script:CurationLinkJob -or -not$closeChildren.Count -or -not$closeJob.Process.HasExited -or @($closeChildren|Where-Object{Get-Process -Id $_ -ErrorAction SilentlyContinue}).Count -or (Test-Path -LiteralPath $closeJob.Folder)){throw 'Fechar a janela não encerrou a busca do link, os processos filhos e a pasta temporária.'}
             Select-ComboTag $CurationTabCombo 'Todas'
             # Todas as músicas respeita "Mostrar arquivadas": sem elas, só faixas com decisão numa pesquisa visível.
             $curationTrackCount=@($script:Curation.faixas).Count
