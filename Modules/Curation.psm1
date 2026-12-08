@@ -204,7 +204,8 @@ function Get-CurationTrackUrl {
 # é reescrito a cada importação. Continua útil depois da correção no CuePoint, para as faixas antigas
 # gravadas sem link. O backup do CuePoint continua só para leitura.
 
-$script:SoundCloudUrnPattern = '^soundcloud:tracks:(\d+)$'
+# \A e \z (não ^ e $) para recusar um "\n" no fim; [0-9] (não \d) para recusar dígitos Unicode.
+$script:SoundCloudUrnPattern = '\Asoundcloud:tracks:([0-9]+)\z'
 
 function Get-CurationTrackUrn {
     # URN de faixa do SoundCloud (soundcloud:tracks:<número>) de fontes, ou $null.

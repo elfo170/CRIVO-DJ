@@ -14,7 +14,11 @@ Import-Module (Join-Path $PSScriptRoot 'Curation.psm1')
 # Continua útil depois da correção no CuePoint, para as faixas antigas gravadas sem link.
 
 $script:ResolvedLinksVersion = 1
-$script:UrnPattern = '^soundcloud:tracks:(\d+)$'
+# \A e \z (não ^ e $) para recusar um "\n" no fim; [0-9] (não \d) para recusar dígitos Unicode.
+$script:UrnPattern = '\Asoundcloud:tracks:([0-9]+)\z'
+# Pastas temporárias da consulta: %TEMP%\crivo-link-<guid sem hífens>. Só elas são apagadas.
+$script:FolderPrefix = 'crivo-link-'
+$script:FolderNamePattern = '\Acrivo-link-[0-9a-f]{32}\z'
 
 function Get-CurationResolvedLinksPath {
     return Join-Path (Get-CrivoCurationFolder) 'links-resolvidos.json'
@@ -86,6 +90,118 @@ function Read-ResolverOutput {
     } catch { return '' }
 }
 
+function Test-ResolverFolderPath {
+    # Só uma pasta crivo-link-<guid> direto no %TEMP% pode ser apagada pelo resolvedor.
+    param([AllowNull()][AllowEmptyString()][string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+        $parent = [IO.Path]::GetDirectoryName($full)
+        $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    } catch { return $false }
+    return ([string]::Equals($parent, $temp, [StringComparison]::OrdinalIgnoreCase) -and [IO.Path]::GetFileName($full) -cmatch $script:FolderNamePattern)
+}
+
+function Remove-ResolverFolder {
+    # Apaga a pasta temporária da consulta (só out.txt e err.txt) com algumas tentativas, porque o
+    # Windows pode segurar o arquivo por um instante depois que o processo morre. Não segue atalhos
+    # (junction) nem apaga subpastas: o resolvedor nunca cria nada disso. $true quando a pasta sumiu.
+    param([AllowNull()][AllowEmptyString()][string]$Path, [ValidateRange(1, 50)][int]$Attempts = 10)
+    if (-not (Test-ResolverFolderPath -Path $Path)) { return $false }
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        if (-not [IO.Directory]::Exists($Path)) { return $true }
+        try {
+            $info = [IO.DirectoryInfo]::new($Path)
+            if (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+            if (@($info.GetDirectories()).Count) { return $false }
+            foreach ($file in @($info.GetFiles())) { $file.Attributes = [IO.FileAttributes]::Normal; $file.Delete() }
+            $info.Delete($false)
+        } catch {}
+        if (-not [IO.Directory]::Exists($Path)) { return $true }
+        Start-Sleep -Milliseconds 100
+    }
+    return (-not [IO.Directory]::Exists($Path))
+}
+
+function Get-ResolverProcessDescendants {
+    # Processos filhos, netos etc. de $RootId (o yt-dlp.exe é um PyInstaller: o executável abre um
+    # segundo processo Python, que faz a consulta). Um filho só conta se nasceu depois do pai, para
+    # não confundir com um processo antigo cujo pai tinha o mesmo número (PID reaproveitado).
+    param([Parameter(Mandatory)][int]$RootId)
+    $result = [Collections.Generic.List[int]]::new()
+    try { $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -ErrorAction Stop) } catch { return ,$result.ToArray() }
+    $created = @{}; $children = @{}
+    foreach ($item in $all) {
+        $id = [int]$item.ProcessId; $parent = [int]$item.ParentProcessId
+        $created[$id] = $item.CreationDate
+        if ($id -eq $parent) { continue }
+        if (-not $children.ContainsKey($parent)) { $children[$parent] = [Collections.Generic.List[int]]::new() }
+        $children[$parent].Add($id)
+    }
+    $seen = @{ $RootId = $true }
+    $queue = [Collections.Generic.Queue[int]]::new(); $queue.Enqueue($RootId)
+    while ($queue.Count) {
+        $current = $queue.Dequeue()
+        if (-not $children.ContainsKey($current)) { continue }
+        foreach ($child in $children[$current]) {
+            if ($seen.ContainsKey($child)) { continue }
+            $seen[$child] = $true
+            if ($null -ne $created[$current] -and $null -ne $created[$child] -and $created[$child] -lt $created[$current]) { continue }
+            $result.Add($child); $queue.Enqueue($child)
+        }
+    }
+    return ,$result.ToArray()
+}
+
+function Stop-CurationLinkResolution {
+    # Encerra a consulta inteira (o yt-dlp e todos os processos que ele abriu) e apaga a pasta
+    # temporária. Matar só o processo principal deixaria o processo Python órfão, terminando a consulta
+    # e segurando a pasta. Usado quando o tempo estoura e quando a janela do CRIVO fecha.
+    # Devolve $true quando não sobrou processo da consulta nem a pasta.
+    param([Parameter(Mandatory)]$Job)
+    $process = $Job.Process
+    $tree = [Collections.Generic.List[Diagnostics.Process]]::new()
+    $running = $false
+    try { $process.Refresh(); $running = -not $process.HasExited } catch {}
+    if ($running) {
+        # Primeiro anota a árvore (com handles: um PID reaproveitado depois não é atingido) e só então mata.
+        foreach ($id in @(Get-ResolverProcessDescendants -RootId ([int]$process.Id))) {
+            try { $tree.Add([Diagnostics.Process]::GetProcessById($id)) } catch {}
+        }
+        $taskkill = Join-Path ([Environment]::GetFolderPath('System')) 'taskkill.exe'
+        try {
+            $killer = Start-Process -FilePath $taskkill -ArgumentList ('/PID {0} /T /F' -f [int]$process.Id) -WindowStyle Hidden -PassThru
+            [void]$killer.WaitForExit(10000)
+        } catch {}
+        try { if (-not $process.HasExited) { $process.Kill() } } catch {}
+    }
+    # Reforço: qualquer processo anotado que o taskkill não alcançou (por exemplo, já sem pai) morre aqui.
+    foreach ($child in $tree) { try { $child.Refresh(); if (-not $child.HasExited) { $child.Kill() } } catch {} }
+    $allExited = $true
+    try { if (-not $process.WaitForExit(5000)) { $allExited = $false } } catch {}
+    foreach ($child in $tree) {
+        try { if (-not $child.WaitForExit(5000)) { $allExited = $false } } catch {}
+        try { $child.Dispose() } catch {}
+    }
+    $folderRemoved = Remove-ResolverFolder -Path $Job.Folder
+    return ($allExited -and $folderRemoved)
+}
+
+function Clear-CurationLinkResolverLeftovers {
+    # Ao abrir o CRIVO: apaga pastas crivo-link-* que sobraram no %TEMP% (o app fechou à força, por
+    # exemplo). Só as mais antigas que o limite: a consulta mais longa dura 5 minutos, então uma pasta
+    # recente pode ser de outra janela do CRIVO ainda consultando. Devolve quantas foram apagadas.
+    param([ValidateRange(0, 1440)][int]$OlderThanMinutes = 10)
+    $removed = 0
+    $limit = (Get-Date).AddMinutes(-$OlderThanMinutes)
+    try { $candidates = @([IO.DirectoryInfo]::new([IO.Path]::GetTempPath()).GetDirectories($script:FolderPrefix + '*')) } catch { return 0 }
+    foreach ($folder in $candidates) {
+        if ($folder.Name -cnotmatch $script:FolderNamePattern -or $folder.LastWriteTime -gt $limit) { continue }
+        if (Remove-ResolverFolder -Path $folder.FullName -Attempts 1) { $removed++ }
+    }
+    return $removed
+}
+
 function Start-CurationLinkResolution {
     # Inicia a consulta (não espera). A interface acompanha com Complete-CurationLinkResolution num
     # temporizador, sem travar. A saída vai para uma pasta temporária, apagada ao terminar.
@@ -99,7 +215,7 @@ function Start-CurationLinkResolution {
     if (-not (Test-Path -LiteralPath $EnginePath -PathType Leaf)) {
         throw [IO.FileNotFoundException]::new('O motor de download (yt-dlp) não está na pasta Tools do CRIVO DJ, e ele é necessário para descobrir o link desta faixa. Instale o CRIVO DJ pelo instalador (.msi) ou pelo pacote para Windows da versão, que já trazem os programas de download.')
     }
-    $folder = Join-Path ([IO.Path]::GetTempPath()) ('crivo-link-' + [guid]::NewGuid().ToString('N'))
+    $folder = Join-Path ([IO.Path]::GetTempPath()) ($script:FolderPrefix + [guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($folder) | Out-Null
     $stdout = Join-Path $folder 'out.txt'; $stderr = Join-Path $folder 'err.txt'
     # Só a consulta: --simulate e --skip-download garantem que nada é baixado; --ignore-config evita
@@ -111,7 +227,7 @@ function Start-CurationLinkResolution {
         # Guardar o handle agora: sem isso o Windows PowerShell pode perder o código de saída.
         $null = $process.Handle
     } catch {
-        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+        [void](Remove-ResolverFolder -Path $folder)
         throw
     }
     return [pscustomobject]@{ Urn = $Urn; Process = $process; Folder = $folder; StdOutPath = $stdout; StdErrPath = $stderr; StartedAt = Get-Date; TimeoutSeconds = $TimeoutSeconds }
@@ -138,7 +254,9 @@ function Get-CurationLinkResolutionStatus {
         return [pscustomobject]@{ Status = 'falhou'; Url = $null }
     }
     if ($ErrorText -match '(?i)HTTP Error (404|410|403|401)\b|\bprivate\b') { return [pscustomobject]@{ Status = 'nao_encontrada'; Url = $null } }
-    if ($ErrorText -match '(?i)getaddrinfo|Failed to resolve|Name or service not known|Temporary failure in name resolution|Unable to connect|Failed to establish a new connection|No connection could be made|Network is unreachable|Connection refused|Connection reset|timed out|Errno 1100[14]|WinError 100(51|60|61|65)|ProxyError') {
+    # Tempo de rede do yt-dlp (--socket-timeout) estourado: o SoundCloud não respondeu a tempo.
+    if ($ErrorText -match '(?i)\btimed out\b|TimeoutError') { return [pscustomobject]@{ Status = 'tempo_esgotado'; Url = $null } }
+    if ($ErrorText -match '(?i)getaddrinfo|Failed to resolve|Name or service not known|Temporary failure in name resolution|Unable to connect|Failed to establish a new connection|No connection could be made|Network is unreachable|Connection refused|Connection reset|Errno 1100[14]|WinError 100(51|60|61|65)|ProxyError') {
         return [pscustomobject]@{ Status = 'sem_internet'; Url = $null }
     }
     return [pscustomobject]@{ Status = 'falhou'; Url = $null }
@@ -154,7 +272,8 @@ function Complete-CurationLinkResolution {
     $status = $null; $url = $null
     if (-not $process.HasExited) {
         if (((Get-Date) - [datetime]$Job.StartedAt).TotalSeconds -le [int]$Job.TimeoutSeconds) { return $null }
-        try { $process.Kill(); [void]$process.WaitForExit(5000) } catch {}
+        # Encerra a árvore inteira (e apaga a pasta) antes de responder.
+        [void](Stop-CurationLinkResolution -Job $Job)
         $status = 'tempo_esgotado'
     } else {
         try { $process.WaitForExit() } catch {}
@@ -163,11 +282,11 @@ function Complete-CurationLinkResolution {
         $result = Get-CurationLinkResolutionStatus -ExitCode $exitCode -Output (Read-ResolverOutput -Path $Job.StdOutPath) -ErrorText (Read-ResolverOutput -Path $Job.StdErrPath)
         $status = $result.Status; $url = $result.Url
     }
-    Remove-Item -LiteralPath $Job.Folder -Recurse -Force -ErrorAction SilentlyContinue
+    [void](Remove-ResolverFolder -Path $Job.Folder)
     # O cache é só um atalho: se não puder ser gravado, a faixa abre do mesmo jeito.
     if ($status -eq 'ok') { try { Save-CurationResolvedLink -Urn $Job.Urn -Url $url | Out-Null } catch {} }
     $message = if ($status -eq 'ok') { '' } else { Get-CurationLinkResolutionMessage -Status $status }
     return [pscustomobject]@{ Status = $status; Url = $url; Message = $message }
 }
 
-Export-ModuleMember -Function Get-CurationResolvedLinksPath, Get-CurationResolvedLinks, Save-CurationResolvedLink, Start-CurationLinkResolution, Complete-CurationLinkResolution, Get-CurationLinkResolutionStatus, Get-CurationLinkResolutionMessage
+Export-ModuleMember -Function Get-CurationResolvedLinksPath, Get-CurationResolvedLinks, Save-CurationResolvedLink, Start-CurationLinkResolution, Complete-CurationLinkResolution, Stop-CurationLinkResolution, Clear-CurationLinkResolverLeftovers, Get-CurationLinkResolutionStatus, Get-CurationLinkResolutionMessage
