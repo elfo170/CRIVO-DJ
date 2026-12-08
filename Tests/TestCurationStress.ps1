@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
-param([int]$TrackCount = 3000)
+param([int]$TrackCount = 3000, [int]$MissingLinks = 60, [int]$HistoryOperations = 40, [int]$HistoryItems = 300)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -55,7 +55,27 @@ try {
     Assert-True (@($found | Where-Object { -not $_.Titulo.StartsWith('Faixa número 12') }).Count -eq 0) 'a busca deve trazer só as faixas digitadas'
     Assert-True ($slowest -lt 0.5) "uma tecla na busca levou $slowest s"
 
-    Write-Output ("CURADORIA STRESS OK: {0} faixas, {1:N2}s para preparar, {2:N0} ms na tecla mais lenta" -f $TrackCount, $prepare.Elapsed.TotalSeconds, ($slowest * 1000))
+    # Vínculos AUSENTES com histórico grande: o status é recalculado na thread da janela (foco, troca de
+    # aba, vincular, desvincular). O histórico é indexado uma vez e a busca sem resultado fica guardada
+    # até a pasta History mudar.
+    foreach ($module in @('Common', 'History', 'CurationLinks')) { Import-Module (Join-Path $app "Modules\$module.psm1") -Force }
+    for ($o = 0; $o -lt $HistoryOperations; $o++) {
+        $items = New-Object Collections.Generic.List[object]
+        for ($i = 0; $i -lt $HistoryItems; $i++) { $items.Add([pscustomobject]@{ Index = $i; Source = "C:\CRIVO-Stress-Origem\op$o\faixa$i.mp3"; Destination = "C:\CRIVO-Stress-Destino\op$o\faixa$i.mp3"; Result = 'Copied'; DestinationHash = ('{0:X64}' -f ($o * 100000 + $i)) }) }
+        [void](Save-OperationHistory -Operation ([pscustomobject]@{ Id = "stress-$o"; Date = '2026-02-03'; Action = 'Copy'; Source = 'C:\CRIVO-Stress-Origem'; Destination = 'C:\CRIVO-Stress-Destino'; Items = $items.ToArray() }))
+    }
+    $audioFolder = Join-Path $testRoot 'Audio'; [IO.Directory]::CreateDirectory($audioFolder) | Out-Null
+    for ($m = 0; $m -lt $MissingLinks; $m++) {
+        $file = Join-Path $audioFolder "ausente$m.mp3"; [IO.File]::WriteAllBytes($file, [byte[]](1, 2, 3, [byte]($m % 250)))
+        [void](Set-CurationLink -TrackId "t$m" -Path $file); [IO.File]::Delete($file)
+    }
+    $firstMap = [Diagnostics.Stopwatch]::StartNew(); $map = Get-CurationAcquisitionMap; $firstMap.Stop()
+    $refocus = [Diagnostics.Stopwatch]::StartNew(); $mapAgain = Get-CurationAcquisitionMap; $refocus.Stop()
+    Assert-True (@($map.Values | Where-Object { $_ -eq 'ausente' }).Count -eq $MissingLinks -and @($mapAgain.Values | Where-Object { $_ -eq 'ausente' }).Count -eq $MissingLinks) 'todos os vínculos sem arquivo devem aparecer como ausentes'
+    Assert-True ($firstMap.Elapsed.TotalSeconds -lt 10) "a primeira conferência de $MissingLinks ausentes com histórico ${HistoryOperations}x$HistoryItems levou $($firstMap.Elapsed.TotalSeconds) s"
+    Assert-True ($refocus.Elapsed.TotalSeconds -lt 1) "conferir de novo sem mudança no histórico levou $($refocus.Elapsed.TotalSeconds) s"
+
+    Write-Output ("CURADORIA STRESS OK: {0} faixas, {1:N2}s para preparar, {2:N0} ms na tecla mais lenta; {3} ausentes com histórico {4}x{5}: {6:N2}s na 1a conferência, {7:N0} ms nas seguintes" -f $TrackCount, $prepare.Elapsed.TotalSeconds, ($slowest * 1000), $MissingLinks, $HistoryOperations, $HistoryItems, $firstMap.Elapsed.TotalSeconds, ($refocus.Elapsed.TotalMilliseconds))
 } finally {
     Remove-Item Env:ODT_DATA_ROOT -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue }
