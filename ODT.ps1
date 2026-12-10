@@ -1960,7 +1960,7 @@ function Show-CurationPlaylistDialog {
     $updateGenerate={$generate.IsEnabled=([bool]$state.Ok -and ([bool]$m3u8Check.IsChecked -or [bool]$rekordboxCheck.IsChecked) -and -not[string]::IsNullOrWhiteSpace($nameText.Text))}
     foreach($radio in @($radioResearch,$radioResearchCategory,$radioCategory,$radioPlaylist)){$radio.Add_Checked({& $refresh})}
     $categoryCombo.Add_SelectionChanged({& $refresh});$playlistCombo.Add_SelectionChanged({& $refresh})
-    $m3u8Check.Add_Click({& $updateGenerate});$rekordboxCheck.Add_Click({& $updateGenerate})
+    foreach($check in @($m3u8Check,$rekordboxCheck)){$check.Add_Checked({& $updateGenerate});$check.Add_Unchecked({& $updateGenerate})}
     $nameText.Add_TextChanged({if(-not$state.Updating){& $updateGenerate}})
     $generate.Add_Click({
         $selection=& $getSelection
@@ -1988,6 +1988,8 @@ function Invoke-CurationPlaylist {
         $M3U8=[switch]$choice.M3U8;$Rekordbox=[switch]$choice.Rekordbox
     }
     if(-not$Source){$Source='Research'}
+    # Só os ids que a origem usa (o diálogo sempre tem uma categoria e uma playlist escolhidas nas listas).
+    if($Source -notin @('Research','ResearchCategory')){$ResearchId=''};if($Source -notin @('ResearchCategory','Category')){$CategoryId=''};if($Source -ne 'Playlist'){$PlaylistId=''}
     $originIds=@($ResearchId,$CategoryId,$PlaylistId)|Where-Object{$_}
     try{
         if([string]::IsNullOrWhiteSpace($Name)){$Name=Get-CurationPlaylistName -Curation $script:Curation -Source $Source -ResearchId $ResearchId -CategoryId $CategoryId -PlaylistId $PlaylistId -CurationSettings (Get-CurationSettings -Settings $script:Settings)}
