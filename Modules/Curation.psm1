@@ -559,4 +559,152 @@ function Get-CurationCategoryList {
     return ,$sorted
 }
 
-Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration, Get-CurationResearchSummary, Get-CurationResearchTracks, Get-CurationAllTracks, Get-CurationCategoryList, Get-CurationTrackUrl, Get-CurationSafeCoverUrl, Get-CurationTrackUrn, ConvertTo-SoundCloudApiTrackUrl, Get-CurationEffectiveLink
+# --- BAIXAR APROVADAS (FEAT 4) ------------------------------------------------------------
+# As aprovadas de uma pesquisa viram pedidos da fila BAIXAR no mesmo formato do TrackRequest do
+# Downloader.psm1, com a identidade da faixa junto. Nada é baixado aqui: só os pedidos são montados.
+
+$script:CurationIdentityProperties = @('CurationTrackId', 'CurationResearchId', 'SoundCloudUrn', 'CurationSubfolder')
+$script:CurationDownloadExclusionLabels = [ordered]@{
+    ja_adquirida        = 'já adquirida'
+    ja_na_fila          = 'já na fila'
+    em_conflito         = 'decisão em conflito'
+    provisoria_sem_link = 'provisória sem URL e sem URN'
+    sem_link            = 'sem link do SoundCloud'
+    nao_aprovada        = 'não aprovada nesta pesquisa'
+}
+
+function Get-CurationDownloadExclusionLabel {
+    # Texto curto de cada motivo de exclusão, para a prévia.
+    param([string]$Reason)
+    if ($script:CurationDownloadExclusionLabels.Contains($Reason)) { return $script:CurationDownloadExclusionLabels[$Reason] }
+    return $Reason
+}
+
+function Copy-CurationIdentity {
+    # Copia a identidade da faixa da curadoria (id, pesquisa, URN e subpasta) de um item da fila para
+    # o que o substitui (pedido -> download, fonte do Spotify -> download). Sem identidade, nada muda.
+    param($From, $To)
+    if ($null -eq $From -or $null -eq $To) { return }
+    foreach ($name in $script:CurationIdentityProperties) {
+        if ($null -eq $From.PSObject.Properties[$name]) { continue }
+        $To | Add-Member -MemberType NoteProperty -Name $name -Value $From.$name -Force
+    }
+}
+
+function Get-CurationOutputFolder {
+    # Pasta de saída de um item da fila: a raiz de downloads ou, se o item veio de uma pesquisa com
+    # subpasta, a subpasta dentro dela. A subpasta já é um nome seguro (ConvertTo-SafePathPart).
+    param([Parameter(Mandatory)][string]$Root, $Item)
+    if ($null -eq $Item -or $null -eq $Item.PSObject.Properties['CurationSubfolder']) { return $Root }
+    $subfolder = [string]$Item.CurationSubfolder
+    if ([string]::IsNullOrWhiteSpace($subfolder)) { return $Root }
+    return Join-Path $Root $subfolder
+}
+
+function New-CurationDownloadRequests {
+    # Pedidos da fila BAIXAR para as aprovadas de uma pesquisa. Com -CategoryIds, a faixa precisa ter
+    # todas as categorias marcadas na pesquisa; com -TrackIds, só essas faixas entram.
+    # O link de cada faixa vem de Get-CurationEffectiveLink (URL do CuePoint, senão a resolvida pelo
+    # CRIVO, senão a derivada do URN). Exclusões, com o motivo: decisão em conflito, já adquirida
+    # (-Acquisition: id -> status, adquirida ou revisar), já na fila (por CurationTrackId ou URL) e sem
+    # link (provisória sem URL e sem URN). Devolve { Requests; Excluidas }.
+    param(
+        [Parameter(Mandatory)][AllowNull()]$Curation,
+        [Parameter(Mandatory)][string]$ResearchId,
+        [string[]]$CategoryIds = @(),
+        [string[]]$TrackIds = @(),
+        [string]$DownloadRoot = '',
+        [AllowNull()][object[]]$Queue = @(),
+        $Acquisition = $null,
+        $ResolvedLinks = $null,
+        $CurationSettings = $null
+    )
+    $requests = [Collections.Generic.List[object]]::new()
+    $excluded = [Collections.Generic.List[object]]::new()
+    $result = [pscustomobject]@{ Requests = $requests; Excluidas = $excluded }
+    if ($null -eq $Curation) { return $result }
+    if ($null -eq $CurationSettings) { $CurationSettings = Get-CurationSettings }
+    $index = Get-CurationIndex -Curation $Curation
+    $researchName = ''
+    if ($index.ResearchNames.ContainsKey($ResearchId)) { $researchName = [string]$index.ResearchNames[$ResearchId] }
+    $subfolder = ''
+    if ([bool]$CurationSettings.SubpastaPorPesquisa) { $subfolder = ConvertTo-SafePathPart -Value $researchName -Fallback 'Pesquisa' }
+    $outputFolder = $DownloadRoot
+    if (-not [string]::IsNullOrWhiteSpace($DownloadRoot) -and $subfolder) { $outputFolder = Join-Path $DownloadRoot $subfolder }
+
+    # Decisão em conflito nesta pesquisa (a de outras pesquisas não impede o download aqui).
+    $ordinal = [StringComparer]::Ordinal
+    $conflicting = [Collections.Generic.HashSet[string]]::new($ordinal)
+    if ($index.DecisionsByResearch.ContainsKey($ResearchId)) {
+        foreach ($decision in $index.DecisionsByResearch[$ResearchId]) { if ($decision.InConflict) { [void]$conflicting.Add($decision.TrackId) } }
+    }
+
+    # O que já está na fila: ids da curadoria e URLs de faixa (normalizadas, para pegar também um link colado).
+    $queuedIds = [Collections.Generic.HashSet[string]]::new($ordinal)
+    $queuedUrls = [Collections.Generic.HashSet[string]]::new($ordinal)
+    foreach ($queued in @($Queue)) {
+        if ($null -eq $queued) { continue }
+        if ($null -ne $queued.PSObject.Properties['CurationTrackId'] -and -not [string]::IsNullOrWhiteSpace([string]$queued.CurationTrackId)) { [void]$queuedIds.Add([string]$queued.CurationTrackId) }
+        foreach ($name in @('Url', 'DownloadUrl')) {
+            if ($null -eq $queued.PSObject.Properties[$name]) { continue }
+            $text = [string]$queued.$name
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            [void]$queuedUrls.Add($text)
+            $normalized = ConvertTo-NormalizedSoundCloudUrl -Url $text
+            if ($null -ne $normalized) { [void]$queuedUrls.Add($normalized) }
+        }
+    }
+
+    $wanted = @($CategoryIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $onlyTracks = $null
+    $requestedIds = @($TrackIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($requestedIds.Count) { $onlyTracks = [Collections.Generic.HashSet[string]]::new([string[]]$requestedIds, $ordinal) }
+    $seen = [Collections.Generic.HashSet[string]]::new($ordinal)
+
+    # As linhas prontas da pesquisa (decisão mais recente primeiro) são só lidas, nunca alteradas.
+    foreach ($entry in (Get-CurationResearchView -Index $index -ResearchId $ResearchId)) {
+        if ($entry.Tab -ne 'Aprovadas' -and $entry.Tab -ne 'Pendentes') { continue }
+        $row = $entry.Row
+        $trackId = [string]$row.FaixaId
+        if ($null -ne $onlyTracks -and -not $onlyTracks.Contains($trackId)) { continue }
+        if ($wanted.Count) {
+            $match = $false
+            foreach ($set in $entry.CategorySets) {
+                if ($null -eq $set) { continue }
+                $all = $true; foreach ($categoryId in $wanted) { if (-not $set.Contains($categoryId)) { $all = $false; break } }
+                if ($all) { $match = $true; break }
+            }
+            if (-not $match) { continue }
+        }
+        [void]$seen.Add($trackId)
+        $reason = $null
+        $link = Get-CurationEffectiveLink -Track $row -ResolvedLinks $ResolvedLinks
+        $status = 'nao_adquirida'
+        if ($null -ne $Acquisition -and $Acquisition.ContainsKey($trackId)) { $status = [string]$Acquisition[$trackId] }
+        if ($conflicting.Contains($trackId)) { $reason = 'em_conflito' }
+        elseif ($status -eq 'adquirida' -or $status -eq 'revisar') { $reason = 'ja_adquirida' }
+        elseif ($queuedIds.Contains($trackId) -or ($null -ne $link.Url -and $queuedUrls.Contains($link.Url)) -or ($null -ne $link.DownloadUrl -and $queuedUrls.Contains($link.DownloadUrl))) { $reason = 'ja_na_fila' }
+        elseif ($null -eq $link.DownloadUrl) { $reason = $(if ($row.Provisoria) { 'provisoria_sem_link' } else { 'sem_link' }) }
+        if ($reason) { $excluded.Add([pscustomobject]@{ TrackId = $trackId; Motivo = $reason }); continue }
+        $requests.Add([pscustomobject]@{
+            Kind = 'TrackRequest'; IsSelected = $true
+            Title = [string]$row.Titulo; Artist = [string]$row.Artista; Source = 'soundcloud.com'; Duration = ''
+            Thumbnail = $(if ($row.Capa) { [string]$row.Capa } else { '' })
+            Url = $(if ($link.Url) { [string]$link.Url } else { '' }); DownloadUrl = [string]$link.DownloadUrl
+            Quality = 'MP3 320 kbps'; QualityCode = '320'; Status = 'Pronto'; Progress = ''; ProgressValue = 0
+            Detail = $(if ($researchName) { "Da pesquisa $researchName" } else { 'Da pesquisa' }); Process = $null; OutputFolder = $outputFolder
+            CurationTrackId = $trackId; CurationResearchId = $ResearchId; SoundCloudUrn = $(if ($link.Urn) { [string]$link.Urn } else { '' }); CurationSubfolder = $subfolder
+        })
+        # A mesma faixa (ou o mesmo link) não entra duas vezes no mesmo lote.
+        [void]$queuedIds.Add($trackId)
+        if ($link.Url) { [void]$queuedUrls.Add([string]$link.Url) }
+        [void]$queuedUrls.Add([string]$link.DownloadUrl)
+    }
+    # Linhas destacadas que não estão entre as aprovadas desta pesquisa (com as categorias marcadas).
+    if ($null -ne $onlyTracks) {
+        foreach ($trackId in $requestedIds) { if (-not $seen.Contains($trackId)) { [void]$seen.Add($trackId); $excluded.Add([pscustomobject]@{ TrackId = $trackId; Motivo = 'nao_aprovada' }) } }
+    }
+    return $result
+}
+
+Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration, Get-CurationResearchSummary, Get-CurationResearchTracks, Get-CurationAllTracks, Get-CurationCategoryList, Get-CurationTrackUrl, Get-CurationSafeCoverUrl, Get-CurationTrackUrn, ConvertTo-SoundCloudApiTrackUrl, Get-CurationEffectiveLink, New-CurationDownloadRequests, Copy-CurationIdentity, Get-CurationOutputFolder, Get-CurationDownloadExclusionLabel

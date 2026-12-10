@@ -209,7 +209,9 @@ function Start-ODTDownload {
     $arguments=New-Object Collections.Generic.List[string]
     $outputTemplate='%(uploader)s - %(title)s.%(ext)s'
     if($InitialTitle -and $InitialSource){$outputTemplate="$InitialSource - $InitialTitle.%(ext)s"}
-    foreach($value in @('--newline','--progress','--no-color','--windows-filenames','--no-playlist','--embed-metadata','--embed-thumbnail','--convert-thumbnails','jpg','--print','before_dl:ODT_META|%(title)s|%(uploader)s|%(duration_string)s|%(thumbnail)s','--print','after_move:ODT_FILE|%(filepath)s','-P',$pending,'-o',$outputTemplate)){$arguments.Add((ConvertTo-ProcessArgument $value))}
+    # --encoding utf-8: sem ele, no Windows o yt-dlp escreve a saída (e o caminho do ODT_FILE) na página
+    # de código do console (cp1252), e a leitura em UTF-8 estraga pastas e nomes com acento.
+    foreach($value in @('--encoding','utf-8','--newline','--progress','--no-color','--windows-filenames','--no-playlist','--embed-metadata','--embed-thumbnail','--convert-thumbnails','jpg','--print','before_dl:ODT_META|%(title)s|%(uploader)s|%(duration_string)s|%(thumbnail)s','--print','after_move:ODT_FILE|%(filepath)s','-P',$pending,'-o',$outputTemplate)){$arguments.Add((ConvertTo-ProcessArgument $value))}
     if($FFmpegPath){$ffmpeg=if(Test-Path -LiteralPath $FFmpegPath -PathType Leaf){Split-Path -Parent $FFmpegPath}else{$FFmpegPath};$arguments.Add((ConvertTo-ProcessArgument '--ffmpeg-location'));$arguments.Add((ConvertTo-ProcessArgument $ffmpeg))}
     # O yt-dlp interpreta 0 como VBR de alta qualidade (normalmente ~245-260 kbps).
     # Um valor explícito como 320K solicita bitrate constante e mantém o rótulo da UI fiel ao arquivo gerado.
@@ -423,9 +425,12 @@ function Get-ODTDownloadProgress {
         $Download.FinishedAt=Get-Date
         $exitCode=[int]$Download.Process.ExitCode
         $Download|Add-Member NoteProperty AllowExistingFile ([bool]($text -match '(?i)has already been downloaded|already exists|já (?:foi )?baixad')) -Force
-        $existing=$null
+        $existing=$null;$matchedByName=$false
         if($Download.PSObject.Properties['FinalPath'] -and $Download.FinalPath){$existing=Confirm-ODTDownloadedFile -Download $Download -File $Download.FinalPath}
-        if(-not$existing){$existing=Find-DownloadedTrackFile -Download $Download}
+        # Sem o caminho confirmado pelo yt-dlp, o arquivo é procurado pelo título: FileMatchedByName avisa
+        # quem usa o resultado que o arquivo é provável, não certo.
+        if(-not$existing){$existing=Find-DownloadedTrackFile -Download $Download;$matchedByName=[bool]$existing}
+        $Download|Add-Member NoteProperty FileMatchedByName $matchedByName -Force
         if($existing){
             Set-ODTDownloadedMetadata -Download $Download -File $existing
             $Download.Status='Concluido';$progress='100%';$progressValue=100

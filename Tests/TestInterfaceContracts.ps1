@@ -21,7 +21,7 @@ $requiredControls=@(
     'EquipmentProfileCombo','ToolkitCompatibilityButton','CompatibilityChecksGrid',
     'CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck',
     'CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText',
-    'CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton'
+    'CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton','CurationDownloadButton'
 )
 # The regex is deliberately limited to XAML attributes and also catches names in templates.
 $names=@([regex]::Matches($xamlSource,'x:Name="([^"]+)"') | ForEach-Object {$_.Groups[1].Value})
@@ -63,6 +63,11 @@ foreach($curationContract in @('Show-CrivoConfirm -Message "Esquecer a curadoria
 foreach($linkContract in @('Update-CurationLinksFromOperation -Operation $result.Operation','Update-CurationLinksFromUndo -Operation $operation','Sync-CurationLinksWithCuration -Curation $script:Curation','$dialog.Filter=Get-CurationAudioDialogFilter','-ConfirmText ''DESVINCULAR''','VINCULAR ARQUIVO','-OnlyNotAcquired:$onlyNotAcquired')){
     if(-not$source.Contains($linkContract) -and -not$xamlSource.Contains($linkContract)){throw "Contrato dos vínculos de arquivos ausente: $linkContract"}
 }
+# BAIXAR APROVADAS: prévia antes de entrar na fila, identidade levada ao download, subpasta da pesquisa e vínculo ao concluir.
+foreach($downloadCurationContract in @('$CurationDownloadButton.Add_Click({[void](Invoke-CurationDownloadApproved)})',("-ConfirmText 'ADICIONAR {0} FILA'" -f [char]0xC0),'Copy-CurationIdentity -From $request -To $started','Copy-CurationIdentity -From $item -To $resolvedSource','$outputRoot=Get-CurationOutputFolder -Root $currentRoot -Item $request','-OutputRoot $outputRoot -EnginePath $engine','-OutputRoot $outputRoot -SpotifyEnginePath $spotifyEngine','Get-CurationOutputFolder -Root $Path -Item $queued','[void](Complete-CurationDownloads)','Register-CurationDownload -Item $item')){
+    if(-not$source.Contains($downloadCurationContract)){throw "Contrato de BAIXAR APROVADAS ausente: $downloadCurationContract"}
+}
+if($xamlSource -notmatch 'x:Name="CurationTracksGrid"[^>]*SelectionMode="Extended"'){throw 'A lista de músicas da aba Pesquisas precisa permitir destacar várias linhas para BAIXAR APROVADAS.'}
 if($source -match 'urlRecusada'){throw 'A interface não pode exibir nem usar a URL recusada na importação.'}
 
 Write-Output "INTERFACES OK: $($requiredControls.Count) controles essenciais, diálogos próprios, metadados e avisos de recuperação validados."
