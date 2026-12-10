@@ -122,10 +122,20 @@ function Set-CurationLink {
     return $link
 }
 
+function Test-CurationPathLinkedToOther {
+    # $true se o arquivo já está vinculado a uma faixa diferente de -TrackId.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$TrackId)
+    $fullPath = Get-CurationFullPath $Path
+    if (-not $fullPath) { return $false }
+    $byPath = Get-CurationLinksByPath -Store (Read-CurationLinkStore)
+    if (-not $byPath.ContainsKey($fullPath)) { return $false }
+    return (@($byPath[$fullPath] | Where-Object { $_ -cne $TrackId }).Count -gt 0)
+}
+
 function Register-CurationDownload {
     # Download da fila BAIXAR que veio de uma pesquisa (FEAT 4): quando chega a Concluido com o arquivo
     # final, vincula a faixa a ele. Confiança baixa se o áudio veio da busca alternativa (FallbackAttempted),
-    # senão alta. Cada item é tentado uma vez: CurationLinked marca o sucesso e CurationLinkFailed a falha,
+    # se o arquivo foi achado pelo título ou se já pertence a outra faixa; senão alta. Cada item é tentado uma vez: CurationLinked marca o sucesso e CurationLinkFailed a falha,
     # para a fila não repetir a gravação a cada ciclo. Erros sobem para quem chamou (que registra no log).
     # Devolve $true só quando o vínculo foi gravado agora.
     param([Parameter(Mandatory)]$Item)
@@ -139,10 +149,15 @@ function Register-CurationDownload {
     if ($null -ne $Item.PSObject.Properties['FinalPath']) { $path = [string]$Item.FinalPath }
     if ([string]::IsNullOrWhiteSpace($path)) { return $false }
     $fallback = ($null -ne $Item.PSObject.Properties['FallbackAttempted'] -and [bool]$Item.FallbackAttempted)
+    # Confiança alta só quando o arquivo é com certeza desta faixa. Fica baixa (REVISAR) se o arquivo foi
+    # achado pelo título (FileMatchedByName: o yt-dlp não confirmou o caminho) ou se o mesmo arquivo já
+    # está vinculado a outra faixa. Nesse caso o vínculo da outra faixa não é alterado: o usuário decide.
+    $byName = ($null -ne $Item.PSObject.Properties['FileMatchedByName'] -and [bool]$Item.FileMatchedByName)
+    $sharedPath = Test-CurationPathLinkedToOther -Path $path -TrackId $trackId
     $sourceUrl = ''
     if ($null -ne $Item.PSObject.Properties['Url']) { $sourceUrl = [string]$Item.Url }
     $Item | Add-Member -MemberType NoteProperty -Name CurationLinkFailed -Value $true -Force
-    [void](Set-CurationLink -TrackId $trackId -Path $path -Method download -Confidence $(if ($fallback) { 'baixa' } else { 'alta' }) -AudioSource $(if ($fallback) { 'busca alternativa' } else { 'soundcloud' }) -SourceUrl $sourceUrl)
+    [void](Set-CurationLink -TrackId $trackId -Path $path -Method download -Confidence $(if ($fallback -or $byName -or $sharedPath) { 'baixa' } else { 'alta' }) -AudioSource $(if ($fallback) { 'busca alternativa' } else { 'soundcloud' }) -SourceUrl $sourceUrl)
     $Item | Add-Member -MemberType NoteProperty -Name CurationLinkFailed -Value $false -Force
     $Item | Add-Member -MemberType NoteProperty -Name CurationLinked -Value $true -Force
     return $true
