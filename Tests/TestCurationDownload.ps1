@@ -197,11 +197,68 @@ try {
     $pasted = [pscustomobject]@{ Kind = 'Download'; Status = 'Concluido'; FinalPath = $file1; Url = $url1 }
     Assert-True (-not (Register-CurationDownload -Item $pasted)) 'download de link colado não mexe nos vínculos'
 
-    # 12. Contrato com o Downloader: os campos lidos na conclusão continuam no objeto do download.
-    $downloader = [IO.File]::ReadAllText((Join-Path $app 'Modules\Downloader.psm1'))
-    foreach ($field in @("Kind='Download'", 'FinalPath', 'FallbackAttempted', "Status='Concluido'")) { Assert-True ($downloader.Replace(' ', '').Contains($field)) "o Downloader ainda usa $field" }
+    # Arquivo que já é de outra faixa: vincula com confiança baixa (REVISAR) e não mexe no vínculo da outra.
+    $shared = New-FakeDownload -Request $request -FinalPath $file1
+    $shared.CurationTrackId = $T2
+    Assert-True (Register-CurationDownload -Item $shared) 'arquivo de outra faixa também vincula'
+    Assert-True ((Get-CurationLink -TrackId $T2)['confianca'] -eq 'baixa' -and (Get-CurationLink -TrackId $T1)['confianca'] -eq 'alta') 'caminho já vinculado a outra faixa: a nova fica baixa e a outra continua alta'
+    $map = Get-CurationAcquisitionMap
+    Assert-True ($map[$T2] -eq 'revisar' -and $map[$T1] -eq 'adquirida') 'o mesmo arquivo não deixa as duas faixas como ADQUIRIDA'
 
-    Write-Output 'CURADORIA BAIXAR APROVADAS OK: pedidos, formato, subpasta, categorias, linhas destacadas, fila, adquiridas, só URN, link resolvido, provisória sem link, identidade, conclusão (alta, baixa, uma vez, falha) e contrato do downloader'
+    # 12. Downloader -> vínculo, com subpasta e nome acentuados (sem rede: saída do yt-dlp simulada).
+    Import-Module (Join-Path $app 'Modules\Downloader.psm1') -Force
+    function New-FinishedDownload {
+        # Download Kind=Download com o processo já encerrado e a saída do yt-dlp no arquivo -StdOut.
+        param([string]$Folder, [string]$Title, [string]$StdOut, [string]$TrackId)
+        $process = [pscustomobject]@{ HasExited = $true; ExitCode = 0 }; $process | Add-Member ScriptMethod Refresh {} -Force
+        $stdErr = Join-Path $testRoot ('err-' + [guid]::NewGuid().ToString('N') + '.log'); [IO.File]::WriteAllText($stdErr, '')
+        $item = [pscustomobject]@{ Kind = 'Download'; Title = $Title; Duration = ''; Thumbnail = ''; LockMetadata = $true; Url = 'https://soundcloud.com/artista-sintetico/faixa-acentuada'; DownloadUrl = 'https://soundcloud.com/artista-sintetico/faixa-acentuada'
+            StdOutPath = $StdOut; StdErrPath = $stdErr; ProgressValue = 0; Progress = '0%'; Detail = ''; Process = $process; FinishedAt = $null; OutputFolder = $Folder; FinalPath = ''; Status = 'Baixando'; FallbackAttempted = $false; CurationTrackId = $TrackId }
+        return Get-ODTDownloadProgress -Download $item
+    }
+    $accentFolder = Join-Path $downloadRoot 'Pesquisa Sintética Ação'
+    $accentFile = New-FakeAudio -Path (Join-Path $accentFolder 'Artista Sintético - Faixa Única Çedilha.mp3') -Seed 9
+    $utf8Out = Join-Path $testRoot 'utf8.out.log'
+    [IO.File]::WriteAllText($utf8Out, "[download] 100%`nODT_FILE|$accentFile`n", [Text.UTF8Encoding]::new($false))
+    $done = New-FinishedDownload -Folder $accentFolder -Title 'Faixa Única Çedilha' -StdOut $utf8Out -TrackId $T3
+    Assert-True ($done.Status -eq 'Concluido' -and $done.FinalPath -eq $accentFile -and -not [bool]$done.FileMatchedByName) 'saída em UTF-8: o caminho acentuado do ODT_FILE é confirmado como está'
+    Remove-CurationLink -TrackId $T3 | Out-Null
+    Assert-True (Register-CurationDownload -Item $done) 'download com caminho acentuado vincula'
+    Assert-True ((Get-CurationLink -TrackId $T3)['caminho'] -eq $accentFile -and (Get-CurationLink -TrackId $T3)['confianca'] -eq 'alta') 'caminho confirmado pelo yt-dlp: vínculo no arquivo certo, confiança alta'
+
+    # Saída em cp1252 (yt-dlp sem --encoding): o caminho lido não existe e o arquivo é achado pelo título.
+    # O achado pelo título nunca vira confiança alta (caso do QA: título "Intro" casou com outra faixa).
+    $introFolder = Join-Path $downloadRoot 'Pesquisa Sintética Intro'
+    $wrong = New-FakeAudio -Path (Join-Path $introFolder 'Forss - Intro (Extended).mp3') -Seed 11
+    $ansiOut = Join-Path $testRoot 'ansi.out.log'
+    [IO.File]::WriteAllText($ansiOut, "ODT_FILE|$(Join-Path $introFolder 'Artista Sintético - Intro.mp3')`n", [Text.Encoding]::GetEncoding(1252))
+    $guess = New-FinishedDownload -Folder $introFolder -Title 'Intro' -StdOut $ansiOut -TrackId $P5
+    Assert-True ($guess.Status -eq 'Concluido' -and $guess.FinalPath -eq $wrong -and [bool]$guess.FileMatchedByName) 'sem o caminho confirmado, o arquivo vem da busca pelo título e fica marcado'
+    Assert-True (Register-CurationDownload -Item $guess) 'o arquivo achado pelo título também vincula'
+    Assert-True ((Get-CurationLink -TrackId $P5)['confianca'] -eq 'baixa' -and (Get-CurationAcquisitionMap)[$P5] -eq 'revisar') 'achado pelo título: confiança baixa (REVISAR), nunca alta'
+
+    # 13. Nome da subpasta: sem caracteres de controle e sem ponto no fim depois do corte em 80.
+    #     (o Downloader reimporta o Common dentro dele; aqui ele volta para o escopo do teste)
+    Import-Module (Join-Path $app 'Modules\Common.psm1') -Force
+    Assert-True ((ConvertTo-SafePathPart -Value ("Pesquisa" + [char]7 + " A" + [char]0 + "ção" + [char]0x7F)) -eq 'Pesquisa Ação') 'caracteres de controle saem do nome'
+    Assert-True ((ConvertTo-SafePathPart -Value ([string][char]1 + [char]2)) -eq 'Dado faltante') 'só caracteres de controle: usa o nome padrão'
+    $cut = ConvertTo-SafePathPart -Value (('a' * 78) + '. .b')
+    Assert-True ($cut -eq ('a' * 78) -and -not $cut.EndsWith('.')) 'cortado em 80, o nome não termina em ponto nem espaço'
+    # O comportamento antigo continua igual para os outros usos (Organizer, exportações).
+    $same = [ordered]@{ '  Ação: "Mix" / Teste?  ' = 'Ação- -Mix- - Teste-'; 'CON' = '_CON'; ' ... ' = 'Dado faltante'; "Tab`tLinha`r`nFim" = 'Tab Linha Fim'; ('b' * 90) = ('b' * 80); 'Faixa Única.' = 'Faixa Única' }
+    foreach ($key in $same.Keys) { Assert-True ((ConvertTo-SafePathPart -Value $key) -ceq $same[$key]) "nome seguro sem mudança para '$key' (veio: $(ConvertTo-SafePathPart -Value $key))" }
+    $backup = Read-CuePointBackup -Path $fixture
+    foreach ($research in $backup['data']['entities']['research']) { if ($research['id'] -eq $R1) { $research['name'] = 'Pesquisa' + [char]9 + [char]27 + ' Sintética ' + ('x' * 60) + '.fim' } }
+    $curation = Import-TestBackup -Backup $backup
+    $folder = [string](@((New-Requests $curation).Requests)[0].CurationSubfolder)
+    Assert-True ($folder.Length -le 80 -and $folder -notmatch '\p{Cc}' -and -not $folder.EndsWith('.') -and $folder.StartsWith('Pesquisa Sintética x')) "subpasta da pesquisa sem controle e sem ponto final (veio: $folder)"
+
+    # 14. Contrato com o Downloader: os campos lidos na conclusão continuam no objeto do download,
+    #     e o yt-dlp continua recebendo --encoding utf-8.
+    $downloader = [IO.File]::ReadAllText((Join-Path $app 'Modules\Downloader.psm1'))
+    foreach ($field in @("Kind='Download'", 'FinalPath', 'FallbackAttempted', "Status='Concluido'", 'FileMatchedByName', "'--encoding','utf-8'")) { Assert-True ($downloader.Replace(' ', '').Contains($field)) "o Downloader ainda usa $field" }
+
+    Write-Output 'CURADORIA BAIXAR APROVADAS OK: pedidos, formato, subpasta, categorias, linhas destacadas, fila, adquiridas, só URN, link resolvido, provisória sem link, identidade, conclusão (alta, baixa, uma vez, falha, arquivo de outra faixa), caminho acentuado, achado pelo título, nome seguro e contrato do downloader'
 } finally {
     Remove-Item Env:ODT_DATA_ROOT -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue }
