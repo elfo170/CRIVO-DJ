@@ -122,6 +122,32 @@ function Set-CurationLink {
     return $link
 }
 
+function Register-CurationDownload {
+    # Download da fila BAIXAR que veio de uma pesquisa (FEAT 4): quando chega a Concluido com o arquivo
+    # final, vincula a faixa a ele. Confiança baixa se o áudio veio da busca alternativa (FallbackAttempted),
+    # senão alta. Cada item é tentado uma vez: CurationLinked marca o sucesso e CurationLinkFailed a falha,
+    # para a fila não repetir a gravação a cada ciclo. Erros sobem para quem chamou (que registra no log).
+    # Devolve $true só quando o vínculo foi gravado agora.
+    param([Parameter(Mandatory)]$Item)
+    $trackId = ''
+    if ($null -ne $Item.PSObject.Properties['CurationTrackId']) { $trackId = [string]$Item.CurationTrackId }
+    if ([string]::IsNullOrWhiteSpace($trackId)) { return $false }
+    if ($null -eq $Item.PSObject.Properties['Status'] -or [string]$Item.Status -ne 'Concluido') { return $false }
+    if ($null -ne $Item.PSObject.Properties['CurationLinked'] -and [bool]$Item.CurationLinked) { return $false }
+    if ($null -ne $Item.PSObject.Properties['CurationLinkFailed'] -and [bool]$Item.CurationLinkFailed) { return $false }
+    $path = ''
+    if ($null -ne $Item.PSObject.Properties['FinalPath']) { $path = [string]$Item.FinalPath }
+    if ([string]::IsNullOrWhiteSpace($path)) { return $false }
+    $fallback = ($null -ne $Item.PSObject.Properties['FallbackAttempted'] -and [bool]$Item.FallbackAttempted)
+    $sourceUrl = ''
+    if ($null -ne $Item.PSObject.Properties['Url']) { $sourceUrl = [string]$Item.Url }
+    $Item | Add-Member -MemberType NoteProperty -Name CurationLinkFailed -Value $true -Force
+    [void](Set-CurationLink -TrackId $trackId -Path $path -Method download -Confidence $(if ($fallback) { 'baixa' } else { 'alta' }) -AudioSource $(if ($fallback) { 'busca alternativa' } else { 'soundcloud' }) -SourceUrl $sourceUrl)
+    $Item | Add-Member -MemberType NoteProperty -Name CurationLinkFailed -Value $false -Force
+    $Item | Add-Member -MemberType NoteProperty -Name CurationLinked -Value $true -Force
+    return $true
+}
+
 function Remove-CurationLink {
     # Só por ação do usuário (DESVINCULAR). O arquivo de áudio não é tocado.
     param([Parameter(Mandatory)][string]$TrackId)
@@ -454,4 +480,4 @@ function Sync-CurationLinksWithCuration {
     return $result
 }
 
-Export-ModuleMember -Function Get-CurationLinksPath, Get-CurationLinks, Get-CurationLink, Set-CurationLink, Remove-CurationLink, Update-CurationLinksFromOperation, Update-CurationLinksFromUndo, Test-CurationLink, Get-CurationAcquisitionStatus, Get-CurationAcquisitionMap, Sync-CurationLinksWithCuration
+Export-ModuleMember -Function Get-CurationLinksPath, Get-CurationLinks, Get-CurationLink, Set-CurationLink, Register-CurationDownload, Remove-CurationLink, Update-CurationLinksFromOperation, Update-CurationLinksFromUndo, Test-CurationLink, Get-CurationAcquisitionStatus, Get-CurationAcquisitionMap, Sync-CurationLinksWithCuration

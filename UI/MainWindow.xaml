@@ -864,7 +864,7 @@
                   <CheckBox x:Name="CurationOnlyNotAcquiredCheck" Grid.Column="4" Content="Só não adquiridas" FontSize="11" Margin="12,0,0,0" VerticalAlignment="Center" ToolTip="Mostra só as músicas sem arquivo vinculado ou com o arquivo vinculado ausente." />
                 </Grid>
                 <Border Grid.Row="1" Background="#D0CCC3" BorderBrush="#777269" BorderThickness="1" Margin="0,6,0,0">
-                  <DataGrid x:Name="CurationTracksGrid" IsReadOnly="True" AlternationCount="2" RowHeight="44" SelectionMode="Single" SelectionUnit="FullRow" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                  <DataGrid x:Name="CurationTracksGrid" IsReadOnly="True" AlternationCount="2" RowHeight="44" SelectionMode="Extended" SelectionUnit="FullRow" ScrollViewer.HorizontalScrollBarVisibility="Auto">
                     <DataGrid.Columns>
                       <DataGridTemplateColumn Header="" Width="46">
                         <DataGridTemplateColumn.CellTemplate>
@@ -897,11 +897,13 @@
                 <ColumnDefinition Width="150" />
                 <ColumnDefinition Width="190" />
                 <ColumnDefinition Width="210" />
+                <ColumnDefinition Width="190" />
               </Grid.ColumnDefinitions>
               <TextBlock x:Name="CurationSummaryText" Text="Importe um backup do CuePoint para ver as pesquisas aqui." Foreground="#45413B" FontSize="10" VerticalAlignment="Center" />
               <Button x:Name="CurationUnlinkButton" Grid.Column="1" Content="DESVINCULAR" Margin="7,0,0,0" IsEnabled="False" ToolTip="Remove o vínculo da música selecionada. O arquivo de áudio não é apagado nem alterado." />
               <Button x:Name="CurationLinkButton" Grid.Column="2" Content="VINCULAR ARQUIVO…" Margin="7,0,0,0" IsEnabled="False" ToolTip="Liga a música selecionada a um arquivo de áudio que você já tem. O arquivo só é lido." />
               <Button x:Name="CurationOpenButton" Grid.Column="3" Content="ABRIR NO NAVEGADOR" Margin="7,0,0,0" IsEnabled="False" ToolTip="Abre no navegador o link da faixa no SoundCloud." />
+              <Button x:Name="CurationDownloadButton" Grid.Column="4" Content="BAIXAR APROVADAS" Style="{StaticResource PrimaryButton}" Margin="7,0,0,0" IsEnabled="False" ToolTip="Coloca na fila BAIXAR as aprovadas da pesquisa selecionada (com as categorias marcadas) que ainda não foram adquiridas. O download só começa em Iniciar download." />
             </Grid>
           </Grid>
         </TabItem>
