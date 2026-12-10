@@ -216,7 +216,7 @@ $controlNames = @(
     'ToolkitRoot','ToolkitSubTabs','ToolkitUsbPathText','ToolkitChooseUsbButton','ToolkitScanUsbButton','ToolkitProblemCount','ToolkitAttentionCount','ToolkitUnknownCount','ToolkitOverallText','ToolkitChecksGrid','ToolkitLimitText','ToolkitExportButton','ToolkitFirstAidButton',
     'EquipmentProfileCombo','ToolkitCompatibilityButton','ToolkitCompatibilityStatus','CompatibilityChecksGrid','CompatibilitySourceText','ToolkitOpenEquipmentSourceButton',
     'ToolkitBackupDestinationText','ToolkitChooseBackupDestinationButton','ToolkitBackupSummaryText','ToolkitBackupResultText','ToolkitCreateBackupButton','ToolkitRecoveryStatusText',
-    'CurationRoot','CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck','CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText','CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton','CurationDownloadButton',
+    'CurationRoot','CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck','CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText','CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton','CurationDownloadButton','CurationPlaylistButton',
     'TotalCount','ReadyCount','NoGenreCount','DuplicateCount','GenreCounter1','GenreCounter2','GenreCounter3','GenreLabel1','GenreLabel2','GenreLabel3','SearchText','OrganizerListFilterCombo','PreviewGrid','PlanSummary','Progress','EditTrackMetadataButton',
     'ApplyButton','SupportCrivoButton','UndoButton','OpenHistoryButton','StatusText'
 )
@@ -1733,6 +1733,7 @@ function Update-CurationLinkButtons {
     $CurationLinkButton.IsEnabled=$canLink
     $CurationUnlinkButton.IsEnabled=($canLink -and $null -ne $status -and $status -ne 'nao_adquirida')
     Update-CurationDownloadButton
+    Update-CurationPlaylistButton
     if($script:CurationLinksError){
         $CurationLinkButton.ToolTip=$script:CurationLinksError;$CurationUnlinkButton.ToolTip=$script:CurationLinksError
     }elseif($multiple){
@@ -1865,6 +1866,171 @@ function Invoke-CurationDownloadApproved {
     $DownloadStatusText.Text="$($requests.Count) música(s) da pesquisa na lista. Clique em Iniciar download para começar."
     $MainTabs.SelectedIndex=0;Update-ContextInformation
     return $requests.Count
+}
+
+function Update-CurationPlaylistButton {
+    $ready=($null -ne $script:Curation -and -not$script:CurationLinksError)
+    $CurationPlaylistButton.IsEnabled=$ready
+    $CurationPlaylistButton.ToolTip=if($script:CurationLinksError){$script:CurationLinksError}elseif(-not$ready){'Importe um backup do CuePoint primeiro.'}else{'Gera uma playlist (M3U8 e/ou direto no Rekordbox) com os arquivos vinculados de uma pesquisa, categoria ou playlist do CuePoint, na ordem do CuePoint.'}
+}
+
+function Get-CurationPlaylistPreview {
+    # Contagem rápida para o diálogo, com o mapa de aquisição já carregado (sem ler os arquivos).
+    param([string]$Source,[string]$ResearchId,[string]$CategoryId,[string]$PlaylistId)
+    $ids=Get-CurationPlaylistTrackIds -Curation $script:Curation -Source $Source -ResearchId $ResearchId -CategoryId $CategoryId -PlaylistId $PlaylistId
+    $withFile=0
+    foreach($id in $ids){if($null -ne $script:CurationAcquisition -and $script:CurationAcquisition.ContainsKey($id) -and $script:CurationAcquisition[$id] -in @('adquirida','revisar')){$withFile++}}
+    return [pscustomobject]@{Total=$ids.Count;ComArquivo=$withFile;Faltantes=($ids.Count-$withFile)}
+}
+
+function Show-CurationPlaylistDialog {
+    # Diálogo do GERAR PLAYLIST, no estilo do Show-CrivoDialog. Devolve a escolha ou $null (cancelado).
+    $brush={param($color)[Windows.Media.BrushConverter]::new().ConvertFromString($color)}
+    $research=$CurationResearchGrid.SelectedItem
+    $categories=@(Get-CurationCategoryList -Curation $script:Curation)
+    $cuePointPlaylists=if($script:Curation.PSObject.Properties['playlists']){@($script:Curation.playlists)}else{@()}
+    $playlists=@($cuePointPlaylists|Where-Object{$null -ne $_}|ForEach-Object{[pscustomobject]@{Id=[string]$_.id;Nome=[string]$_.nome}}|Sort-Object -Property Nome)
+    $selectedCategory=@($CurationCategoryList.SelectedItems)
+    $dialog=New-Object Windows.Window
+    $dialog.Title='CRIVO DJ — Gerar playlist';$dialog.Width=560;$dialog.SizeToContent='Height';$dialog.MaxHeight=760
+    $dialog.WindowStartupLocation='CenterOwner';$dialog.ResizeMode='NoResize';$dialog.WindowStyle='None';$dialog.ShowInTaskbar=$false
+    $dialog.Background=& $brush '#B4B0A8';$dialog.Foreground=& $brush '#171613';$dialog.FontFamily='Segoe UI'
+    if($window -and $window.IsLoaded){$dialog.Owner=$window};if($window.Icon){$dialog.Icon=$window.Icon}
+    $shell=New-Object Windows.Controls.Border;$shell.BorderBrush=& $brush '#171613';$shell.BorderThickness='1'
+    $layout=New-Object Windows.Controls.Grid
+    foreach($i in 1..3){$row=New-Object Windows.Controls.RowDefinition;$row.Height=[Windows.GridLength]::Auto;$layout.RowDefinitions.Add($row)}
+    $header=New-Object Windows.Controls.Border;$header.Background=& $brush '#171613';$header.Padding='16,12'
+    $headerText=New-Object Windows.Controls.TextBlock;$headerText.Text='GERAR PLAYLIST';$headerText.Foreground=& $brush '#F2F0EA';$headerText.FontWeight='Bold';$headerText.FontSize=13;$header.Child=$headerText
+    [Windows.Controls.Grid]::SetRow($header,0);$layout.Children.Add($header)|Out-Null
+    $content=New-Object Windows.Controls.Border;$content.Background=& $brush '#E1DED6';$content.Padding='18,14,18,14'
+    $panel=New-Object Windows.Controls.StackPanel;$content.Child=$panel
+    $label={param($text)$t=New-Object Windows.Controls.TextBlock;$t.Text=$text;$t.FontWeight='Bold';$t.FontSize=11;$t.Margin='0,10,0,4';$t.Foreground=& $brush '#45413B';$panel.Children.Add($t)|Out-Null}
+    & $label 'ORIGEM'
+    $researchName=if($null -ne $research){[string]$research.Nome}else{''}
+    $radioResearch=New-Object Windows.Controls.RadioButton;$radioResearch.GroupName='CurationPlaylistSource';$radioResearch.Margin='0,2'
+    $radioResearch.Content=if($researchName){"Aprovadas da pesquisa selecionada ($researchName)"}else{'Aprovadas da pesquisa selecionada (escolha uma pesquisa na lista)'}
+    $radioResearchCategory=New-Object Windows.Controls.RadioButton;$radioResearchCategory.GroupName='CurationPlaylistSource';$radioResearchCategory.Margin='0,2';$radioResearchCategory.Content='Aprovadas da pesquisa selecionada, só de uma categoria'
+    $radioCategory=New-Object Windows.Controls.RadioButton;$radioCategory.GroupName='CurationPlaylistSource';$radioCategory.Margin='0,2';$radioCategory.Content='Uma categoria em todas as pesquisas'
+    $radioPlaylist=New-Object Windows.Controls.RadioButton;$radioPlaylist.GroupName='CurationPlaylistSource';$radioPlaylist.Margin='0,2';$radioPlaylist.Content='Uma playlist do CuePoint'
+    foreach($radio in @($radioResearch,$radioResearchCategory,$radioCategory,$radioPlaylist)){$panel.Children.Add($radio)|Out-Null}
+    $radioResearch.IsEnabled=($null -ne $research);$radioResearchCategory.IsEnabled=($null -ne $research -and $categories.Count -gt 0)
+    $radioCategory.IsEnabled=($categories.Count -gt 0);$radioPlaylist.IsEnabled=($playlists.Count -gt 0)
+    & $label 'CATEGORIA'
+    $categoryCombo=New-Object Windows.Controls.ComboBox;$categoryCombo.DisplayMemberPath='Nome';$categoryCombo.Height=28;$categoryCombo.ItemsSource=$categories;$panel.Children.Add($categoryCombo)|Out-Null
+    if($selectedCategory.Count){foreach($item in $categories){if([string]$item.Id -eq [string]$selectedCategory[0].Id){$categoryCombo.SelectedItem=$item;break}}}
+    if($null -eq $categoryCombo.SelectedItem -and $categories.Count){$categoryCombo.SelectedIndex=0}
+    & $label 'PLAYLIST DO CUEPOINT'
+    $playlistCombo=New-Object Windows.Controls.ComboBox;$playlistCombo.DisplayMemberPath='Nome';$playlistCombo.Height=28;$playlistCombo.ItemsSource=$playlists;$panel.Children.Add($playlistCombo)|Out-Null
+    if($playlists.Count){$playlistCombo.SelectedIndex=0}
+    & $label 'NOME DA PLAYLIST'
+    $nameText=New-Object Windows.Controls.TextBox;$nameText.Height=28;$nameText.VerticalContentAlignment='Center';$nameText.MaxLength=200;$panel.Children.Add($nameText)|Out-Null
+    $previewText=New-Object Windows.Controls.TextBlock;$previewText.TextWrapping='Wrap';$previewText.Margin='0,12,0,0';$previewText.FontSize=12;$panel.Children.Add($previewText)|Out-Null
+    & $label 'GERAR'
+    $m3u8Check=New-Object Windows.Controls.CheckBox;$m3u8Check.Content='Arquivo M3U8 (salvo na pasta Exports do CRIVO; abre no Rekordbox e em outros players)';$m3u8Check.IsChecked=$true;$m3u8Check.Margin='0,2';$panel.Children.Add($m3u8Check)|Out-Null
+    $rekordboxCheck=New-Object Windows.Controls.CheckBox;$rekordboxCheck.Content='Direto no Rekordbox (com o Rekordbox fechado; backup do banco antes; só acrescenta o que falta)';$rekordboxCheck.IsChecked=$false;$rekordboxCheck.Margin='0,2';$panel.Children.Add($rekordboxCheck)|Out-Null
+    [Windows.Controls.Grid]::SetRow($content,1);$layout.Children.Add($content)|Out-Null
+    $footer=New-Object Windows.Controls.StackPanel;$footer.Orientation='Horizontal';$footer.HorizontalAlignment='Right';$footer.Margin='12,10,12,12'
+    $cancel=New-Object Windows.Controls.Button;$cancel.Content='CANCELAR';$cancel.MinWidth=112;$cancel.Height=36;$cancel.Margin='0,0,8,0';$cancel.IsCancel=$true;$cancel.Background=& $brush '#C5C1B8';$cancel.Foreground=& $brush '#171613';$cancel.BorderBrush=& $brush '#6F6A62'
+    $generate=New-Object Windows.Controls.Button;$generate.Content='GERAR';$generate.MinWidth=112;$generate.Height=36;$generate.Background=& $brush '#171613';$generate.Foreground=& $brush '#F2F0EA';$generate.BorderBrush=& $brush '#24221F';$generate.FontWeight='Bold'
+    $footer.Children.Add($cancel)|Out-Null;$footer.Children.Add($generate)|Out-Null
+    [Windows.Controls.Grid]::SetRow($footer,2);$layout.Children.Add($footer)|Out-Null
+    $shell.Child=$layout;$dialog.Content=$shell
+    $state=@{Choice=$null;AutoName='';Updating=$false;Ok=$false}
+    $getSelection={
+        $source=if($radioResearchCategory.IsChecked){'ResearchCategory'}elseif($radioCategory.IsChecked){'Category'}elseif($radioPlaylist.IsChecked){'Playlist'}else{'Research'}
+        [pscustomobject]@{Source=$source;ResearchId=$(if($null -ne $research){[string]$research.Id}else{''});CategoryId=$(if($null -ne $categoryCombo.SelectedItem){[string]$categoryCombo.SelectedItem.Id}else{''});PlaylistId=$(if($null -ne $playlistCombo.SelectedItem){[string]$playlistCombo.SelectedItem.Id}else{''})}
+    }
+    $refresh={
+        $selection=& $getSelection
+        $categoryCombo.IsEnabled=($selection.Source -in @('ResearchCategory','Category'));$playlistCombo.IsEnabled=($selection.Source -eq 'Playlist')
+        $ok=$false
+        try{
+            $settings=Get-CurationSettings -Settings $script:Settings
+            $suggested=Get-CurationPlaylistName -Curation $script:Curation -Source $selection.Source -ResearchId $selection.ResearchId -CategoryId $selection.CategoryId -PlaylistId $selection.PlaylistId -CurationSettings $settings
+            if([string]::IsNullOrWhiteSpace($nameText.Text) -or $nameText.Text -ceq $state.AutoName){$state.Updating=$true;$nameText.Text=$suggested;$state.Updating=$false}
+            $state.AutoName=$suggested
+            $preview=Get-CurationPlaylistPreview -Source $selection.Source -ResearchId $selection.ResearchId -CategoryId $selection.CategoryId -PlaylistId $selection.PlaylistId
+            $previewText.Text="$($preview.Total) música(s) nesta origem: $($preview.ComArquivo) com arquivo vinculado, $($preview.Faltantes) sem arquivo (ficam de fora e aparecem no resultado)."
+            $ok=($preview.ComArquivo -gt 0)
+        }catch{$previewText.Text='Escolha a origem da playlist.'}
+        $state.Ok=$ok;& $updateGenerate
+    }
+    $updateGenerate={$generate.IsEnabled=([bool]$state.Ok -and ([bool]$m3u8Check.IsChecked -or [bool]$rekordboxCheck.IsChecked) -and -not[string]::IsNullOrWhiteSpace($nameText.Text))}
+    foreach($radio in @($radioResearch,$radioResearchCategory,$radioCategory,$radioPlaylist)){$radio.Add_Checked({& $refresh})}
+    $categoryCombo.Add_SelectionChanged({& $refresh});$playlistCombo.Add_SelectionChanged({& $refresh})
+    $m3u8Check.Add_Click({& $updateGenerate});$rekordboxCheck.Add_Click({& $updateGenerate})
+    $nameText.Add_TextChanged({if(-not$state.Updating){& $updateGenerate}})
+    $generate.Add_Click({
+        $selection=& $getSelection
+        $state.Choice=[pscustomobject]@{Source=$selection.Source;ResearchId=$selection.ResearchId;CategoryId=$selection.CategoryId;PlaylistId=$selection.PlaylistId;Name=$nameText.Text.Trim();M3U8=[bool]$m3u8Check.IsChecked;Rekordbox=[bool]$rekordboxCheck.IsChecked}
+        $dialog.DialogResult=$true;$dialog.Close()
+    })
+    if($radioResearch.IsEnabled){$radioResearch.IsChecked=$true}elseif($radioCategory.IsEnabled){$radioCategory.IsChecked=$true}elseif($radioPlaylist.IsEnabled){$radioPlaylist.IsChecked=$true}
+    & $refresh
+    [void]$dialog.ShowDialog()
+    return $state.Choice
+}
+
+function Invoke-CurationPlaylist {
+    # GERAR PLAYLIST: faixas da origem na ordem do CuePoint (Curation.psm1), arquivos vinculados, M3U8 na
+    # pasta Exports (reescrito por inteiro a cada vez) e/ou gravação direta no Rekordbox (o helper só
+    # acrescenta o que falta). O log recebe só ids e contagens. Sem -Confirmed abre o diálogo.
+    param([string]$Source='',[string]$ResearchId='',[string]$CategoryId='',[string]$PlaylistId='',[string]$Name='',[switch]$M3U8,[switch]$Rekordbox,[switch]$Confirmed,[switch]$Quiet)
+    if($null -eq $script:Curation){if(-not$Quiet){Show-Message 'Importe um backup do CuePoint primeiro.' 'Gerar playlist'};return $null}
+    Update-CurationAcquisition
+    if($script:CurationLinksError){if(-not$Quiet){Show-Message $script:CurationLinksError 'Vínculos ilegíveis' Warning};Update-CurationPlaylistButton;return $null}
+    if(-not$Confirmed){
+        $choice=Show-CurationPlaylistDialog
+        if($null -eq $choice){return $null}
+        $Source=$choice.Source;$ResearchId=$choice.ResearchId;$CategoryId=$choice.CategoryId;$PlaylistId=$choice.PlaylistId;$Name=$choice.Name
+        $M3U8=[switch]$choice.M3U8;$Rekordbox=[switch]$choice.Rekordbox
+    }
+    if(-not$Source){$Source='Research'}
+    $originIds=@($ResearchId,$CategoryId,$PlaylistId)|Where-Object{$_}
+    try{
+        if([string]::IsNullOrWhiteSpace($Name)){$Name=Get-CurationPlaylistName -Curation $script:Curation -Source $Source -ResearchId $ResearchId -CategoryId $CategoryId -PlaylistId $PlaylistId -CurationSettings (Get-CurationSettings -Settings $script:Settings)}
+        $Name=$Name.Trim()
+        $ids=Get-CurationPlaylistTrackIds -Curation $script:Curation -Source $Source -ResearchId $ResearchId -CategoryId $CategoryId -PlaylistId $PlaylistId
+        $resolved=Resolve-CurationPlaylistFiles -TrackIds $ids -Curation $script:Curation -Settings $script:Settings
+    }catch{
+        Write-AppLog -Message "GERAR PLAYLIST ($Source $($originIds -join ' ')): a lista não pôde ser montada ($($_.Exception.GetType().Name))." -Level WARN
+        if(-not$Quiet){Show-Message 'Não foi possível montar a playlist desta origem. Nada foi gravado.' 'Gerar playlist' Warning}
+        return $null
+    }
+    $tracks=@($resolved.Tracks);$missing=@($resolved.Faltantes)
+    $result=[pscustomobject]@{Name=$Name;Total=$ids.Count;Tracks=$tracks.Count;Faltantes=$missing;M3U8Path=$null;M3U8Error=$null;Rekordbox=$null;RekordboxError=$null}
+    if($tracks.Count){
+        if($M3U8){
+            try{
+                $exportRoot=Join-Path (Get-AppDataRoot) 'Exports';[IO.Directory]::CreateDirectory($exportRoot)|Out-Null
+                $path=Join-Path $exportRoot ((ConvertTo-SafePathPart $Name 'CuePoint')+'.m3u8')
+                Export-TracksM3U8 -Tracks $tracks -Path $path|Out-Null;$result.M3U8Path=$path
+            }catch{$result.M3U8Error='O arquivo M3U8 não pôde ser gravado.';Write-AppLog -Message "GERAR PLAYLIST: falha ao gravar o M3U8 ($($_.Exception.GetType().Name))." -Level WARN}
+        }
+        if($Rekordbox){
+            try{$result.Rekordbox=Write-RekordboxPlaylistDirect -Tracks $tracks -PlaylistName $Name}
+            catch{$result.RekordboxError=$_.Exception.Message;Write-AppLog -Message "GERAR PLAYLIST: a gravação direta no Rekordbox não foi feita ($($_.Exception.GetType().Name))." -Level WARN}
+        }
+    }
+    $byReason=@($missing|Group-Object -Property Motivo|ForEach-Object{"$($_.Count) $($_.Name)"})
+    $m3u8State=if($result.M3U8Path){'gravado'}elseif($M3U8){'não gravado'}else{'não pedido'}
+    $rekordboxState=if($result.Rekordbox){"$([int]$result.Rekordbox.tracksAddedToPlaylist) acrescentada(s), $([int]$result.Rekordbox.tracksInPlaylist) na playlist"}elseif($Rekordbox){'não gravado'}else{'não pedido'}
+    Write-AppLog -Message "GERAR PLAYLIST ($Source $($originIds -join ' ')): $($ids.Count) música(s), $($tracks.Count) com arquivo, $($missing.Count) faltante(s)$(if($byReason.Count){' ('+($byReason -join ', ')+')'}); M3U8: $m3u8State; Rekordbox: $rekordboxState."
+    try{Update-CurationAcquisitionView}catch{Write-AppLog -Message "A aba Pesquisas não foi atualizada após gerar a playlist ($($_.Exception.GetType().Name))." -Level WARN}
+    if(-not$Quiet){
+        $message="Playlist: $Name`n`n$($ids.Count) música(s) na origem; $($tracks.Count) com arquivo entraram na playlist, na ordem do CuePoint."
+        if(-not$tracks.Count){$message+="`n`nNenhuma música desta origem tem arquivo vinculado: nada foi gravado."}
+        if($result.M3U8Path){$message+="`n`nM3U8 salvo em:`n$($result.M3U8Path)"}elseif($result.M3U8Error){$message+="`n`n$($result.M3U8Error)"}
+        if($result.Rekordbox){$import=$result.Rekordbox;$message+="`n`nRekordbox: $($import.tracksInPlaylist) música(s) na playlist; $($import.tracksAddedToPlaylist) acrescentada(s) agora; $($import.tracksAddedToCollection) nova(s) na coleção; $($import.tracksNeedingAnalysis) precisam de análise no Rekordbox.`nBackup do banco: $($import.BackupPath)"}
+        elseif($result.RekordboxError){$message+="`n`nRekordbox não foi alterado: $($result.RekordboxError)"}
+        if($missing.Count){
+            $lines=@($missing|Select-Object -First 15|ForEach-Object{$label=if($_.Artista){"$($_.Artista) - $($_.Titulo)"}elseif($_.Titulo){[string]$_.Titulo}else{'(sem título)'};"• $label — $(Get-CurationPlaylistMissingLabel -Reason ([string]$_.Motivo))"})
+            $message+="`n`nFicaram de fora ($($missing.Count)):`n"+($lines -join "`n");if($missing.Count -gt 15){$message+="`n+ $($missing.Count-15) outra(s)"}
+        }
+        $icon=if($result.RekordboxError -or $result.M3U8Error){[Windows.MessageBoxImage]::Warning}else{[Windows.MessageBoxImage]::Information}
+        Show-Message $message 'Gerar playlist' $icon
+    }
+    return $result
 }
 
 function Complete-CurationDownloads {
@@ -2120,6 +2286,7 @@ $CurationOnlyNotAcquiredCheck.Add_Click({Update-CurationTracksView})
 $CurationLinkButton.Add_Click({[void](Invoke-CurationLinkFile)})
 $CurationUnlinkButton.Add_Click({[void](Invoke-CurationUnlink)})
 $CurationDownloadButton.Add_Click({[void](Invoke-CurationDownloadApproved)})
+$CurationPlaylistButton.Add_Click({[void](Invoke-CurationPlaylist)})
 
 $UndoButton.Add_Click({
     $operation = Select-HistoryOperation
@@ -2300,7 +2467,7 @@ Initialize-CurationView
 if ($ValidateOnly) {
     if (-not $window.Icon) { throw 'O ícone próprio do CRIVO DJ não foi carregado na janela.' }
     $tabOrder=@($MainTabs.Items|ForEach-Object{[string]$_.Header}) -join '|';if($tabOrder -ne 'BAIXAR|ORGANIZAR|AUDITORIA|KIT DE FERRAMENTAS USB|PESQUISAS'){throw "Ordem de abas inválida: $tabOrder"}
-    foreach($curationControl in @('CurationRoot','CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck','CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText','CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton','CurationDownloadButton')){if(-not(Get-Variable -Name $curationControl -Scope Script -ValueOnly -ErrorAction SilentlyContinue)){throw "Controle da aba Pesquisas não foi carregado: $curationControl"}}
+    foreach($curationControl in @('CurationRoot','CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck','CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText','CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton','CurationDownloadButton','CurationPlaylistButton')){if(-not(Get-Variable -Name $curationControl -Scope Script -ValueOnly -ErrorAction SilentlyContinue)){throw "Controle da aba Pesquisas não foi carregado: $curationControl"}}
     $curationHeaders=@($CurationTracksGrid.Columns|ForEach-Object{[string]$_.Header});foreach($header in @('MÚSICA','ARTISTA','CATEGORIAS','DECISÃO','PROVISÓRIA','CONFLITO','AQUISIÇÃO')){if($curationHeaders -notcontains $header){throw "A coluna '$header' da aba Pesquisas não foi carregada."}}
     $curationTabs=@($CurationTabCombo.Items|ForEach-Object{[string]$_.Tag}) -join '|';if($curationTabs -ne 'Aprovadas|Rejeitadas|Pendentes|Todas'){throw "Opções da aba Pesquisas inválidas: $curationTabs"}
     if(-not$SourceText -or -not$SendRekordboxCheck -or -not$OrganizerPlaylistNameText -or -not$PlaylistNameFromFolderRadio -or -not$PlaylistNameCustomRadio -or -not$TemplateVariablesButton -or -not$OrganizerListFilterCombo -or -not$EditTrackMetadataButton -or -not$AuditLibraryModeButton -or -not$AuditUsbModeButton -or -not$AuditUsbPathText -or -not$AuditFilterCombo -or -not$EditAuditMetadataButton -or -not$ReviewAuditButton -or -not$AuditDuplicateCount -or -not$ToolkitSubTabs -or -not$ToolkitUsbPathText -or -not$ToolkitScanUsbButton -or -not$ToolkitChecksGrid -or -not$ToolkitExportButton -or -not$EquipmentProfileCombo -or -not$ToolkitCompatibilityButton -or -not$CompatibilityChecksGrid -or -not$ToolkitOpenEquipmentSourceButton -or -not$ToolkitBackupDestinationText -or -not$ToolkitCreateBackupButton -or -not$ToolkitRecoveryStatusText -or -not$SystemCheckButton -or -not$ExportDiagnosticButton -or -not$EnvironmentStatusText){throw 'Controles do fluxo Baixar > Organizar > Auditoria > Kit de ferramentas USB não foram carregados.'}
@@ -2346,7 +2513,7 @@ if ($ValidateOnly) {
         try{
             $env:ODT_DATA_ROOT=$curationValidationRoot;[IO.Directory]::CreateDirectory($curationValidationRoot)|Out-Null
             $MainTabs.SelectedIndex=4;Initialize-CurationView;Update-ContextInformation
-            if($CurationForgetButton.IsEnabled -or $CurationOpenButton.IsEnabled -or $CurationResearchGrid.Items.Count -or $CurationTracksGrid.Items.Count -or $StatusText.Text -ne 'PESQUISAS • IMPORTE UM BACKUP DO CUEPOINT' -or -not$CurationSummaryText.Text.StartsWith('Importe um backup do CuePoint')){throw 'O estado vazio da aba Pesquisas não foi exibido.'}
+            if($CurationForgetButton.IsEnabled -or $CurationOpenButton.IsEnabled -or $CurationPlaylistButton.IsEnabled -or $CurationResearchGrid.Items.Count -or $CurationTracksGrid.Items.Count -or $StatusText.Text -ne 'PESQUISAS • IMPORTE UM BACKUP DO CUEPOINT' -or -not$CurationSummaryText.Text.StartsWith('Importe um backup do CuePoint')){throw 'O estado vazio da aba Pesquisas não foi exibido.'}
             # Backup encontrado: CANCELAR não importa nada; IMPORTAR ESTE importa o mais recente da pasta.
             $curationBackupFolder=Join-Path $curationValidationRoot 'BackupsCuePoint';[IO.Directory]::CreateDirectory($curationBackupFolder)|Out-Null
             Copy-Item -LiteralPath $ValidationCuePointBackup -Destination (Join-Path $curationBackupFolder 'cuepoint-backup-validacao.json')
@@ -2391,6 +2558,18 @@ if ($ValidateOnly) {
             $MainTabs.SelectedIndex=4
             if((Invoke-CurationDownloadApproved -Confirmed -Quiet) -ne 0 -or $script:DownloadQueue.Count -ne ($queueBefore+$addedDownloads)){throw 'Repetir BAIXAR APROVADAS não pode duplicar a fila.'}
             for($queueIndex=$script:DownloadQueue.Count-1;$queueIndex -ge $queueBefore;$queueIndex--){$script:DownloadQueue.RemoveAt($queueIndex)}
+            # GERAR PLAYLIST: M3U8 na pasta Exports só com as músicas que têm arquivo, na ordem do CuePoint, e
+            # as outras contadas como faltantes. A gravação direta no Rekordbox não é feita aqui (usaria o banco real).
+            if(-not$CurationPlaylistButton.IsEnabled){throw 'GERAR PLAYLIST deve ficar ativo com uma curadoria importada.'}
+            $CurationTracksGrid.SelectedIndex=0;$playlistTrackId=[string]$CurationTracksGrid.SelectedItem.FaixaId
+            if(-not(Invoke-CurationLinkFile -Path $validationAudio -Quiet)){throw 'O arquivo de validação do GERAR PLAYLIST não foi vinculado.'}
+            $playlistIds=Get-CurationPlaylistTrackIds -Curation $script:Curation -Source Research -ResearchId ([string]$selectedResearch.Id)
+            $playlistName=Get-CurationPlaylistName -Curation $script:Curation -Source Research -ResearchId ([string]$selectedResearch.Id) -CurationSettings (Get-CurationSettings -Settings $script:Settings)
+            $playlistResult=Invoke-CurationPlaylist -Source Research -ResearchId ([string]$selectedResearch.Id) -M3U8 -Confirmed -Quiet
+            if($null -eq $playlistResult -or -not$playlistResult.M3U8Path -or -not(Test-Path -LiteralPath $playlistResult.M3U8Path -PathType Leaf) -or -not$playlistResult.M3U8Path.StartsWith((Join-Path (Get-AppDataRoot) 'Exports'),[StringComparison]::OrdinalIgnoreCase) -or $null -ne $playlistResult.Rekordbox){throw 'GERAR PLAYLIST não gravou o M3U8 na pasta Exports.'}
+            $playlistLines=[IO.File]::ReadAllLines($playlistResult.M3U8Path,[Text.Encoding]::UTF8)
+            if($playlistIds -notcontains $playlistTrackId -or $playlistResult.Name -cne $playlistName -or $playlistLines.Count -ne 3 -or $playlistLines[0] -cne '#EXTM3U' -or $playlistLines[2] -ne $validationAudio -or $playlistResult.Tracks -ne 1 -or $playlistResult.Total -ne $playlistIds.Count -or @($playlistResult.Faltantes).Count -ne ($playlistIds.Count-1)){throw 'GERAR PLAYLIST não gerou o M3U8 esperado (só a música com arquivo, e as outras como faltantes).'}
+            Select-CurationTrackRow $playlistTrackId;[void](Invoke-CurationUnlink -Confirmed);$CurationTracksGrid.SelectedIndex=-1
             $validationLogs=@(Get-ChildItem -LiteralPath $curationValidationRoot -Recurse -File -Filter '*.log' -ErrorAction SilentlyContinue)
             if(-not$validationLogs.Count){throw 'Os registros dos vínculos não foram gravados no log.'}
             foreach($validationLog in $validationLogs){$logText=[IO.File]::ReadAllText($validationLog.FullName);if($logText.Contains($validationAudioName) -or $logText.IndexOf($curationValidationRoot,[StringComparison]::OrdinalIgnoreCase) -ge 0){throw 'O log não pode conter caminhos nem nomes de arquivos do usuário.'}}

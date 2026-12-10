@@ -707,4 +707,198 @@ function New-CurationDownloadRequests {
     return $result
 }
 
-Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration, Get-CurationResearchSummary, Get-CurationResearchTracks, Get-CurationAllTracks, Get-CurationCategoryList, Get-CurationTrackUrl, Get-CurationSafeCoverUrl, Get-CurationTrackUrn, ConvertTo-SoundCloudApiTrackUrl, Get-CurationEffectiveLink, New-CurationDownloadRequests, Copy-CurationIdentity, Get-CurationOutputFolder, Get-CurationDownloadExclusionLabel
+# --- GERAR PLAYLIST (FEAT 5) --------------------------------------------------------------
+# As faixas de uma origem (pesquisa, pesquisa + categoria, categoria em todas as pesquisas ou playlist
+# do CuePoint), na mesma ordem do CuePoint (sourceTrackIds e compareItems em data/playlists.ts), e os
+# arquivos vinculados a elas no formato que Export-TracksM3U8 e Write-RekordboxPlaylistDirect esperam.
+# Toda comparação de chave é ordinal (unidade de código UTF-16, como o "<" do JavaScript), nunca pela
+# cultura. Nada é gravado aqui além do reparo de vínculo que a conferência já faz.
+
+$script:CurationPlaylistSources = @('Research', 'ResearchCategory', 'Category', 'Playlist')
+$script:CurationPlaylistMissingLabels = [ordered]@{
+    nao_adquirida    = 'não adquirida'
+    arquivo_ausente  = 'arquivo ausente'
+    arquivo_repetido = 'mesmo arquivo de outra música da lista'
+}
+
+function Get-CurationPlaylistMissingLabel {
+    # Texto curto de cada motivo de faltante, para o resultado.
+    param([string]$Reason)
+    if ($script:CurationPlaylistMissingLabels.Contains($Reason)) { return $script:CurationPlaylistMissingLabels[$Reason] }
+    return $Reason
+}
+
+function ConvertTo-CurationSortText {
+    # Data ISO do CuePoint como texto (o JSON pode ter virado [datetime] em algum caminho de leitura).
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) }
+    return [string]$Value
+}
+
+function Get-CurationOrdinalOrder {
+    # Ordena registros por uma lista de chaves de texto, comparadas uma a uma de forma ordinal. As chaves
+    # viram um texto só, separadas por U+0000 (menor que qualquer caractere, então uma chave que é prefixo
+    # de outra fica antes, como no JavaScript); a posição original desempata (ordenação estável).
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items, [Parameter(Mandatory)][scriptblock]$Keys)
+    $count = $Items.Length
+    if ($count -lt 2) { return ,@($Items) }
+    $separator = [string][char]0
+    $sortKeys = [string[]]::new($count)
+    $positions = [int[]]::new($count)
+    for ($i = 0; $i -lt $count; $i++) {
+        $parts = @(& $Keys $Items[$i]) | ForEach-Object { ([string]$_).Replace($separator, '') }
+        $sortKeys[$i] = ($parts -join $separator) + $separator + $i.ToString('D10', [Globalization.CultureInfo]::InvariantCulture)
+        $positions[$i] = $i
+    }
+    [Array]::Sort($sortKeys, $positions, [StringComparer]::Ordinal)
+    $sorted = [object[]]::new($count)
+    for ($i = 0; $i -lt $count; $i++) { $sorted[$i] = $Items[$positions[$i]] }
+    return ,$sorted
+}
+
+function Get-CurationPlaylistTrackIds {
+    # Ids das faixas de uma origem, na ordem do CuePoint:
+    #   Research          aprovadas da pesquisa, pela data de criação da decisão (empate: id da decisão);
+    #   ResearchCategory  as mesmas aprovadas, só as classificadas na categoria nesta pesquisa;
+    #   Category          faixas classificadas na categoria em qualquer pesquisa, pela data da classificação
+    #                     (aprovação não é exigida, como no CuePoint);
+    #   Playlist          itens da playlist do CuePoint por posição e depois pelo id do item.
+    # Sem repetição; uma provisória mesclada já chega pela definitiva (importação).
+    param(
+        [Parameter(Mandatory)][AllowNull()]$Curation,
+        [Parameter(Mandatory)][ValidateSet('Research', 'ResearchCategory', 'Category', 'Playlist')][string]$Source,
+        [string]$ResearchId = '',
+        [string]$CategoryId = '',
+        [string]$PlaylistId = ''
+    )
+    if ($null -eq $Curation) { return ,[string[]]@() }
+    if ($Source -in @('Research', 'ResearchCategory') -and [string]::IsNullOrWhiteSpace($ResearchId)) { throw 'Escolha uma pesquisa para gerar a playlist.' }
+    if ($Source -in @('ResearchCategory', 'Category') -and [string]::IsNullOrWhiteSpace($CategoryId)) { throw 'Escolha uma categoria para gerar a playlist.' }
+    if ($Source -eq 'Playlist' -and [string]::IsNullOrWhiteSpace($PlaylistId)) { throw 'Escolha uma playlist do CuePoint.' }
+    $ordinal = [StringComparer]::Ordinal
+    $known = [Collections.Generic.HashSet[string]]::new($ordinal)
+    foreach ($track in (Get-CurationItems $Curation 'faixas')) { if ($null -ne $track) { [void]$known.Add([string](Get-CurationField $track 'id')) } }
+
+    $candidates = [Collections.Generic.List[string]]::new()
+    if ($Source -eq 'Playlist') {
+        $items = @((Get-CurationItems $Curation 'itensPlaylist') | Where-Object { $null -ne $_ -and [string](Get-CurationField $_ 'playlistId') -ceq $PlaylistId })
+        foreach ($item in (Get-CurationOrdinalOrder -Items $items -Keys { param($r) [string](Get-CurationField $r 'posicao'); [string](Get-CurationField $r 'id') })) { $candidates.Add([string](Get-CurationField $item 'faixaId')) }
+    } else {
+        $approved = [Collections.Generic.List[string]]::new()
+        if ($Source -ne 'Category') {
+            $decisions = @((Get-CurationItems $Curation 'decisoes') | Where-Object { $null -ne $_ -and [string](Get-CurationField $_ 'pesquisaId') -ceq $ResearchId -and [bool](Get-CurationField $_ 'aprovada') })
+            foreach ($decision in (Get-CurationOrdinalOrder -Items $decisions -Keys { param($r) ConvertTo-CurationSortText (Get-CurationField $r 'criadoEm'); [string](Get-CurationField $r 'id') })) { $approved.Add([string](Get-CurationField $decision 'faixaId')) }
+        }
+        if ($Source -eq 'Research') { $candidates.AddRange($approved) }
+        else {
+            $links = @((Get-CurationItems $Curation 'classificacoes') | Where-Object { $null -ne $_ -and [string](Get-CurationField $_ 'categoriaId') -ceq $CategoryId -and ($Source -eq 'Category' -or [string](Get-CurationField $_ 'pesquisaId') -ceq $ResearchId) })
+            $withCategory = [Collections.Generic.List[string]]::new()
+            $withCategorySet = [Collections.Generic.HashSet[string]]::new($ordinal)
+            foreach ($link in (Get-CurationOrdinalOrder -Items $links -Keys { param($r) ConvertTo-CurationSortText (Get-CurationField $r 'criadoEm'); [string](Get-CurationField $r 'id') })) {
+                $trackId = [string](Get-CurationField $link 'faixaId')
+                if ($withCategorySet.Add($trackId)) { $withCategory.Add($trackId) }
+            }
+            if ($Source -eq 'Category') { $candidates.AddRange($withCategory) }
+            else { foreach ($trackId in $approved) { if ($withCategorySet.Contains($trackId)) { $candidates.Add($trackId) } } }
+        }
+    }
+    $seen = [Collections.Generic.HashSet[string]]::new($ordinal)
+    $ids = [Collections.Generic.List[string]]::new()
+    foreach ($trackId in $candidates) { if ($known.Contains($trackId) -and $seen.Add($trackId)) { $ids.Add($trackId) } }
+    return ,$ids.ToArray()
+}
+
+function Get-CurationPlaylistName {
+    # Nome provisório da playlist (D7): ModeloNomePlaylist com {PESQUISA} e, quando há categoria,
+    # SufixoCategoria com {CATEGORIA}. Categoria em todas as pesquisas usa "Todas as pesquisas" no
+    # lugar da pesquisa; uma playlist do CuePoint usa o nome dela.
+    param(
+        [Parameter(Mandatory)][AllowNull()]$Curation,
+        [Parameter(Mandatory)][ValidateSet('Research', 'ResearchCategory', 'Category', 'Playlist')][string]$Source,
+        [string]$ResearchId = '',
+        [string]$CategoryId = '',
+        [string]$PlaylistId = '',
+        $CurationSettings = $null
+    )
+    if ($null -eq $CurationSettings) { $CurationSettings = Get-CurationSettings }
+    $template = [string]$CurationSettings.ModeloNomePlaylist
+    if ([string]::IsNullOrWhiteSpace($template)) { $template = 'CuePoint — {PESQUISA}' }
+    $suffix = [string]$CurationSettings.SufixoCategoria
+    $researchName = ''; $categoryName = ''; $playlistName = ''
+    foreach ($research in (Get-CurationItems $Curation 'pesquisas')) { if ([string](Get-CurationField $research 'id') -ceq $ResearchId) { $researchName = [string](Get-CurationField $research 'nome'); break } }
+    foreach ($category in (Get-CurationItems $Curation 'categorias')) { if ([string](Get-CurationField $category 'id') -ceq $CategoryId) { $categoryName = [string](Get-CurationField $category 'nome'); break } }
+    foreach ($playlist in (Get-CurationItems $Curation 'playlists')) { if ([string](Get-CurationField $playlist 'id') -ceq $PlaylistId) { $playlistName = [string](Get-CurationField $playlist 'nome'); break } }
+    $main = switch ($Source) { 'Category' { 'Todas as pesquisas' } 'Playlist' { $playlistName } default { $researchName } }
+    $name = $template.Replace('{PESQUISA}', $main).Replace('{CATEGORIA}', $(if ($Source -in @('ResearchCategory', 'Category')) { $categoryName } else { '' }))
+    if ($Source -in @('ResearchCategory', 'Category') -and -not $template.Contains('{CATEGORIA}')) { $name += $suffix.Replace('{CATEGORIA}', $categoryName) }
+    $name = ([regex]::Replace($name, '\s+', ' ')).Trim()
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = 'CuePoint' }
+    return $name
+}
+
+function Import-CurationPlaylistDependencies {
+    # CurationLinks importa este módulo; por isso ele (e o Metadata) só é carregado na hora de resolver
+    # os arquivos, se quem chamou ainda não o tiver carregado.
+    if (-not (Get-Command -Name 'Get-CurationAcquisitionMap' -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $PSScriptRoot 'CurationLinks.psm1') }
+    if (-not (Get-Command -Name 'Get-AudioMetadata' -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $PSScriptRoot 'Metadata.psm1') }
+}
+
+function Resolve-CurationPlaylistFiles {
+    # Arquivos vinculados às faixas, na ordem recebida. A conferência é a mesma do Test-CurationLink
+    # (arquivo sumido procurado no histórico do CRIVO e reparado), feita de uma vez para a lista inteira.
+    # Devolve { Tracks; Faltantes }:
+    #   Tracks    FullName, Title, Artist, Album, Genre, Year, Bpm, Key, Bitrate e SampleRate lidos do arquivo
+    #             (Get-AudioMetadata); sem título ou artista no arquivo, valem os da curadoria;
+    #   Faltantes TrackId, Titulo, Artista e Motivo (nao_adquirida, arquivo_ausente ou arquivo_repetido).
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$TrackIds,
+        [AllowNull()]$Curation = $null,
+        $Settings = $null
+    )
+    $tracks = [Collections.Generic.List[object]]::new()
+    $missing = [Collections.Generic.List[object]]::new()
+    $result = [pscustomobject]@{ Tracks = $tracks; Faltantes = $missing }
+    if (-not $TrackIds.Count) { return $result }
+    Import-CurationPlaylistDependencies
+    if ($null -eq $Settings -or $null -eq $Settings.PSObject.Properties['GenreAliases']) { $Settings = [pscustomobject]@{ GenreAliases = [pscustomobject]@{} } }
+    $ordinal = [StringComparer]::Ordinal
+    $info = [Collections.Generic.Dictionary[string,object]]::new($ordinal)
+    foreach ($track in (Get-CurationItems $Curation 'faixas')) { if ($null -ne $track) { $info[[string](Get-CurationField $track 'id')] = $track } }
+    $acquisition = Get-CurationAcquisitionMap
+    $links = Get-CurationLinks
+    $usedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($trackId in $TrackIds) {
+        if ([string]::IsNullOrWhiteSpace($trackId)) { continue }
+        $curated = $null; if ($info.ContainsKey($trackId)) { $curated = $info[$trackId] }
+        $curatedTitle = [string](Get-CurationField $curated 'titulo'); $curatedArtist = [string](Get-CurationField $curated 'artista')
+        $status = 'nao_adquirida'
+        if ($acquisition.ContainsKey($trackId)) { $status = [string]$acquisition[$trackId] }
+        $file = $null
+        if ($status -eq 'adquirida' -or $status -eq 'revisar') {
+            $path = ''
+            if ($links.ContainsKey($trackId) -and $null -ne $links[$trackId] -and $links[$trackId].ContainsKey('caminho')) { $path = [string]$links[$trackId]['caminho'] }
+            if (-not [string]::IsNullOrWhiteSpace($path)) {
+                try { $candidate = [IO.FileInfo]::new([IO.Path]::GetFullPath($path)); if ($candidate.Exists) { $file = $candidate } } catch { $file = $null }
+            }
+        }
+        $reason = $null
+        if ($status -eq 'nao_adquirida') { $reason = 'nao_adquirida' }
+        elseif ($null -eq $file) { $reason = 'arquivo_ausente' }
+        elseif (-not $usedPaths.Add($file.FullName)) { $reason = 'arquivo_repetido' }
+        if ($reason) { $missing.Add([pscustomobject]@{ TrackId = $trackId; Titulo = $curatedTitle; Artista = $curatedArtist; Motivo = $reason }); continue }
+        $metadata = Get-AudioMetadata -File $file -Settings $Settings
+        $title = [string]$metadata.Title
+        if (-not [bool]$metadata.HasTitleMetadata -and -not [string]::IsNullOrWhiteSpace($curatedTitle)) { $title = $curatedTitle }
+        $artist = [string]$metadata.Artist
+        if ([string]::IsNullOrWhiteSpace($artist)) { $artist = $curatedArtist }
+        $tracks.Add([pscustomobject]@{
+            FullName = $file.FullName; Title = $title; Artist = $artist; Album = [string]$metadata.Album; Genre = [string]$metadata.Genre; Year = [string]$metadata.Year
+            Bpm = $metadata.Bpm; Key = [string]$metadata.Key; Bitrate = $metadata.Bitrate; SampleRate = $metadata.SampleRate
+            CurationTrackId = $trackId; Aquisicao = $status
+        })
+    }
+    return $result
+}
+
+Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration, Get-CurationResearchSummary, Get-CurationResearchTracks, Get-CurationAllTracks, Get-CurationCategoryList, Get-CurationTrackUrl, Get-CurationSafeCoverUrl, Get-CurationTrackUrn, ConvertTo-SoundCloudApiTrackUrl, Get-CurationEffectiveLink, New-CurationDownloadRequests, Copy-CurationIdentity, Get-CurationOutputFolder, Get-CurationDownloadExclusionLabel, Get-CurationPlaylistTrackIds, Resolve-CurationPlaylistFiles, Get-CurationPlaylistName, Get-CurationPlaylistMissingLabel
