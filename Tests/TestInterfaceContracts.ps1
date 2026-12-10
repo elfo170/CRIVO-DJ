@@ -77,6 +77,8 @@ if($playlistStart -lt 0 -or $playlistEnd -lt 0){throw 'Invoke-CurationPlaylist n
 $playlistBody=$source.Substring($playlistStart,$playlistEnd-$playlistStart)
 if($playlistBody.Contains('Open-RekordboxApplication')){throw 'GERAR PLAYLIST nao pode abrir o Rekordbox sozinho.'}
 if($playlistBody -match 'Write-AppLog[^\r\n]*(\$Name|\$path|M3U8Path|Titulo|Artista|FullName)'){throw 'O log do GERAR PLAYLIST so pode ter ids e contagens.'}
+# Get-CurationCategoryList devolve ,@(...): dentro de @() a lista vira um item so e o dialogo perde o id da categoria.
+if($source -match '@\(\s*Get-CurationCategoryList'){throw 'Atribua Get-CurationCategoryList a uma variavel antes de usar @(); dentro de @() a lista vira um item so.'}
 if($xamlSource -notmatch 'x:Name="CurationTracksGrid"[^>]*SelectionMode="Extended"'){throw 'A lista de músicas da aba Pesquisas precisa permitir destacar várias linhas para BAIXAR APROVADAS.'}
 if($source -match 'urlRecusada'){throw 'A interface não pode exibir nem usar a URL recusada na importação.'}
 

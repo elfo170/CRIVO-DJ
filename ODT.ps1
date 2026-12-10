@@ -1887,7 +1887,8 @@ function Show-CurationPlaylistDialog {
     # Diálogo do GERAR PLAYLIST, no estilo do Show-CrivoDialog. Devolve a escolha ou $null (cancelado).
     $brush={param($color)[Windows.Media.BrushConverter]::new().ConvertFromString($color)}
     $research=$CurationResearchGrid.SelectedItem
-    $categories=@(Get-CurationCategoryList -Curation $script:Curation)
+    # Get-CurationCategoryList devolve a lista inteira como um só objeto (,@()): atribuir antes de usar @().
+    $categoryList=Get-CurationCategoryList -Curation $script:Curation;$categories=@($categoryList)
     $cuePointPlaylists=if($script:Curation.PSObject.Properties['playlists']){@($script:Curation.playlists)}else{@()}
     $playlists=@($cuePointPlaylists|Where-Object{$null -ne $_}|ForEach-Object{[pscustomobject]@{Id=[string]$_.id;Nome=[string]$_.nome}}|Sort-Object -Property Nome)
     $selectedCategory=@($CurationCategoryList.SelectedItems)
@@ -1926,8 +1927,9 @@ function Show-CurationPlaylistDialog {
     $nameText=New-Object Windows.Controls.TextBox;$nameText.Height=28;$nameText.VerticalContentAlignment='Center';$nameText.MaxLength=200;$panel.Children.Add($nameText)|Out-Null
     $previewText=New-Object Windows.Controls.TextBlock;$previewText.TextWrapping='Wrap';$previewText.Margin='0,12,0,0';$previewText.FontSize=12;$panel.Children.Add($previewText)|Out-Null
     & $label 'GERAR'
-    $m3u8Check=New-Object Windows.Controls.CheckBox;$m3u8Check.Content='Arquivo M3U8 (salvo na pasta Exports do CRIVO; abre no Rekordbox e em outros players)';$m3u8Check.IsChecked=$true;$m3u8Check.Margin='0,2';$panel.Children.Add($m3u8Check)|Out-Null
-    $rekordboxCheck=New-Object Windows.Controls.CheckBox;$rekordboxCheck.Content='Direto no Rekordbox (com o Rekordbox fechado; backup do banco antes; só acrescenta o que falta)';$rekordboxCheck.IsChecked=$false;$rekordboxCheck.Margin='0,2';$panel.Children.Add($rekordboxCheck)|Out-Null
+    $wrapped={param($text)$t=New-Object Windows.Controls.TextBlock;$t.Text=$text;$t.TextWrapping='Wrap';$t}
+    $m3u8Check=New-Object Windows.Controls.CheckBox;$m3u8Check.Content=(& $wrapped 'Arquivo M3U8 (salvo na pasta Exports do CRIVO; abre no Rekordbox e em outros players)');$m3u8Check.IsChecked=$true;$m3u8Check.Margin='0,2';$panel.Children.Add($m3u8Check)|Out-Null
+    $rekordboxCheck=New-Object Windows.Controls.CheckBox;$rekordboxCheck.Content=(& $wrapped 'Direto no Rekordbox (com o Rekordbox fechado; backup do banco antes; só acrescenta o que falta)');$rekordboxCheck.IsChecked=$false;$rekordboxCheck.Margin='0,2';$panel.Children.Add($rekordboxCheck)|Out-Null
     [Windows.Controls.Grid]::SetRow($content,1);$layout.Children.Add($content)|Out-Null
     $footer=New-Object Windows.Controls.StackPanel;$footer.Orientation='Horizontal';$footer.HorizontalAlignment='Right';$footer.Margin='12,10,12,12'
     $cancel=New-Object Windows.Controls.Button;$cancel.Content='CANCELAR';$cancel.MinWidth=112;$cancel.Height=36;$cancel.Margin='0,0,8,0';$cancel.IsCancel=$true;$cancel.Background=& $brush '#C5C1B8';$cancel.Foreground=& $brush '#171613';$cancel.BorderBrush=& $brush '#6F6A62'
