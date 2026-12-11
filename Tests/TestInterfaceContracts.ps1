@@ -21,7 +21,7 @@ $requiredControls=@(
     'EquipmentProfileCombo','ToolkitCompatibilityButton','CompatibilityChecksGrid',
     'CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck',
     'CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText',
-    'CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton','CurationDownloadButton'
+    'CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton','CurationDownloadButton','CurationPlaylistButton'
 )
 # The regex is deliberately limited to XAML attributes and also catches names in templates.
 $names=@([regex]::Matches($xamlSource,'x:Name="([^"]+)"') | ForEach-Object {$_.Groups[1].Value})
@@ -67,6 +67,21 @@ foreach($linkContract in @('Update-CurationLinksFromOperation -Operation $result
 foreach($downloadCurationContract in @('$CurationDownloadButton.Add_Click({[void](Invoke-CurationDownloadApproved)})',("-ConfirmText 'ADICIONAR {0} FILA'" -f [char]0xC0),'Copy-CurationIdentity -From $request -To $started','Copy-CurationIdentity -From $item -To $resolvedSource','$outputRoot=Get-CurationOutputFolder -Root $currentRoot -Item $request','-OutputRoot $outputRoot -EnginePath $engine','-OutputRoot $outputRoot -SpotifyEnginePath $spotifyEngine','Get-CurationOutputFolder -Root $Path -Item $queued','[void](Complete-CurationDownloads)','Register-CurationDownload -Item $item')){
     if(-not$source.Contains($downloadCurationContract)){throw "Contrato de BAIXAR APROVADAS ausente: $downloadCurationContract"}
 }
+# GERAR PLAYLIST: dialogo proprio, faixas na ordem do CuePoint, M3U8 em Exports e o mesmo caminho de gravacao direta
+# do Rekordbox (backup e restauracao), sem abrir o Rekordbox sozinho.
+foreach($playlistContract in @('$CurationPlaylistButton.Add_Click({[void](Invoke-CurationPlaylist)})','function Show-CurationPlaylistDialog','Get-CurationPlaylistTrackIds -Curation $script:Curation -Source $Source','Resolve-CurationPlaylistFiles -TrackIds $ids -Curation $script:Curation','Export-TracksM3U8 -Tracks $tracks -Path $path','Write-RekordboxPlaylistDirect -Tracks $tracks -PlaylistName $Name','Get-CurationPlaylistMissingLabel -Reason','return (Measure-CurationPlaylistFiles -TrackIds $ids)','Get-CurationPlaylistFileName -Name $Name -Folder $exportRoot',"'VER FALTANTES'")){
+    if(-not$source.Contains($playlistContract)){throw "Contrato de GERAR PLAYLIST ausente: $playlistContract"}
+}
+$playlistStart=$source.IndexOf('function Invoke-CurationPlaylist');$playlistEnd=$source.IndexOf("`nfunction ",$playlistStart+10)
+if($playlistStart -lt 0 -or $playlistEnd -lt 0){throw 'Invoke-CurationPlaylist nao encontrada.'}
+$playlistBody=$source.Substring($playlistStart,$playlistEnd-$playlistStart)
+if($playlistBody.Contains('Open-RekordboxApplication')){throw 'GERAR PLAYLIST nao pode abrir o Rekordbox sozinho.'}
+if($playlistBody -match 'Write-AppLog[^\r\n]*(\$Name|\$path|M3U8Path|Titulo|Artista|FullName)'){throw 'O log do GERAR PLAYLIST so pode ter ids e contagens.'}
+# Get-CurationCategoryList devolve ,@(...): dentro de @() a lista vira um item so e o dialogo perde o id da categoria.
+# Previa e resultado contam com a mesma regra (so ADQUIRIDA com arquivo entra; REVISAR nunca) e o M3U8 nao usa o nome cru.
+if($source.Contains("@('adquirida','revisar')")){throw 'A previa do GERAR PLAYLIST tem de contar com Measure-CurationPlaylistFiles, como o resultado.'}
+if($playlistBody.Contains('ConvertTo-SafePathPart')){throw 'O M3U8 do GERAR PLAYLIST tem de usar Get-CurationPlaylistFileName (nomes diferentes nao podem cair no mesmo arquivo).'}
+if($source -match '@\(\s*Get-CurationCategoryList'){throw 'Atribua Get-CurationCategoryList a uma variavel antes de usar @(); dentro de @() a lista vira um item so.'}
 if($xamlSource -notmatch 'x:Name="CurationTracksGrid"[^>]*SelectionMode="Extended"'){throw 'A lista de músicas da aba Pesquisas precisa permitir destacar várias linhas para BAIXAR APROVADAS.'}
 if($source -match 'urlRecusada'){throw 'A interface não pode exibir nem usar a URL recusada na importação.'}
 
