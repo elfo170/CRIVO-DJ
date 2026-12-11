@@ -180,18 +180,57 @@ try {
     Assert-True ($missing.Count -eq 2 -and $missing[0].TrackId -eq $T3 -and $missing[0].Motivo -eq 'arquivo_ausente' -and $missing[1].TrackId -eq $T4 -and $missing[1].Motivo -eq 'nao_adquirida') 'faltantes na ordem da lista, com o motivo'
     Assert-True ($missing[0].Titulo -ceq 'Faixa Três' -and $missing[1].Titulo -ceq 'Faixa Quatro') 'faltante traz o título da curadoria'
     Assert-True ((Get-CurationPlaylistMissingLabel 'nao_adquirida') -ceq 'não adquirida' -and (Get-CurationPlaylistMissingLabel 'arquivo_ausente') -ceq 'arquivo ausente') 'motivos com texto curto'
+    Assert-True ((Get-CurationPlaylistMissingLabel 'vinculo_revisar') -ceq 'vínculo a revisar') 'motivo próprio para vínculo a revisar'
+    $measure = Measure-CurationPlaylistFiles -TrackIds $ids
+    Assert-True ($measure.Total -eq 3 -and $measure.ComArquivo -eq 1 -and $measure.Faltantes -eq 2) "prévia conta igual ao resultado (veio: $($measure.ComArquivo) com arquivo, $($measure.Faltantes) faltantes)"
     # Sem tags no arquivo: vale o título e o artista da curadoria.
     $file4 = New-SilentWav (Join-Path $music 'sem tags.wav')
-    [void](Set-CurationLink -TrackId $T4 -Path $file4 -Method manual -Confidence baixa)
+    [void](Set-CurationLink -TrackId $T4 -Path $file4 -Method manual -Confidence alta)
     $resolved = Resolve-CurationPlaylistFiles -TrackIds $ids -Curation $curation
     $track4 = @($resolved.Tracks | Where-Object { $_.CurationTrackId -eq $T4 })
-    Assert-True ($track4.Count -eq 1 -and $track4[0].Title -ceq 'Faixa Quatro' -and $track4[0].Artist -ceq 'Artista Sintético') "arquivo sem tags usa título e artista da curadoria (veio: $($track4[0].Title) / $($track4[0].Artist))"
-    Assert-True ($track4[0].Aquisicao -eq 'revisar') 'vínculo de confiança baixa (REVISAR) também entra na playlist'
-    # O mesmo arquivo vinculado a duas faixas da lista entra uma vez só.
+    Assert-True ($track4.Count -eq 1 -and $track4[0].Title -ceq 'Faixa Quatro' -and $track4[0].Artist -ceq 'Artista Sintético') "arquivo sem tags usa título e artista da curadoria (veio: $(@($track4 | ForEach-Object { $_.Title }) -join ', '))"
+    Assert-True ($track4[0].Aquisicao -eq 'adquirida') 'faixa que entra é ADQUIRIDA'
+
+    # 4b. Vínculo a revisar (confiança baixa) nunca entra: vai para os faltantes com motivo próprio e não
+    #     reserva o arquivo; na disputa pelo mesmo arquivo a dona é a ADQUIRIDA, seja qual for a ordem.
+    #     A prévia (Measure-CurationPlaylistFiles) conta igual ao resultado em todos os casos.
+    function Assert-Case {
+        param([string]$Label, [string[]]$ExpectedTracks, [string[]]$ExpectedMissing)
+        $r = Resolve-CurationPlaylistFiles -TrackIds $ids -Curation $curation
+        $gotTracks = [string[]]@($r.Tracks | ForEach-Object { [string]$_.CurationTrackId })
+        $gotMissing = [string[]]@($r.Faltantes | ForEach-Object { "$($_.TrackId):$($_.Motivo)" })
+        Assert-True (Test-SameList $gotTracks $ExpectedTracks) "$Label - entram (veio: $($gotTracks -join ', '))"
+        Assert-True (Test-SameList $gotMissing $ExpectedMissing) "$Label - faltantes (veio: $($gotMissing -join ', '))"
+        $m = Measure-CurationPlaylistFiles -TrackIds $ids
+        Assert-True ($m.Total -eq $ids.Count -and $m.ComArquivo -eq $gotTracks.Count -and $m.Faltantes -eq $gotMissing.Count) "$Label - prévia igual ao resultado (prévia $($m.ComArquivo)/$($m.Faltantes), resultado $($gotTracks.Count)/$($gotMissing.Count))"
+    }
+    # Lista: T1, T3, T4. REVISAR sozinha (T4 com confiança baixa, arquivo só dela).
+    [void](Set-CurationLink -TrackId $T4 -Path $file4 -Method manual -Confidence baixa)
+    Assert-Case 'REVISAR sozinha' @($T1) @("${T3}:arquivo_ausente", "${T4}:vinculo_revisar")
+    # REVISAR antes da ADQUIRIDA no mesmo arquivo: T3 (revisar) e T4 (adquirida) no file4.
+    [void](Set-CurationLink -TrackId $T3 -Path $file4 -Method manual -Confidence baixa)
+    [void](Set-CurationLink -TrackId $T4 -Path $file4 -Method manual -Confidence alta)
+    Assert-Case 'REVISAR antes da ADQUIRIDA' @($T1, $T4) @("${T3}:vinculo_revisar")
+    # REVISAR depois da ADQUIRIDA no mesmo arquivo: T3 (adquirida) e T4 (revisar) no file4.
+    [void](Set-CurationLink -TrackId $T3 -Path $file4 -Method manual -Confidence alta)
+    [void](Set-CurationLink -TrackId $T4 -Path $file4 -Method manual -Confidence baixa)
+    Assert-Case 'REVISAR depois da ADQUIRIDA' @($T1, $T3) @("${T4}:vinculo_revisar")
+    # REVISAR no arquivo de uma ADQUIRIDA que vem antes (T1): a ADQUIRIDA entra, a REVISAR fica de fora.
+    [void](Set-CurationLink -TrackId $T3 -Path $file1 -Method manual -Confidence baixa)
+    [void](Set-CurationLink -TrackId $T4 -Path $file4 -Method manual -Confidence alta)
+    Assert-Case 'REVISAR no arquivo da primeira' @($T1, $T4) @("${T3}:vinculo_revisar")
+    # Duas ADQUIRIDAS no mesmo arquivo: a primeira entra, a segunda é arquivo repetido.
     [void](Set-CurationLink -TrackId $T3 -Path $file1 -Method manual -Confidence alta)
-    $resolved = Resolve-CurationPlaylistFiles -TrackIds $ids -Curation $curation
-    Assert-True (@($resolved.Tracks).Count -eq 2 -and @($resolved.Faltantes).Count -eq 1 -and @($resolved.Faltantes)[0].Motivo -eq 'arquivo_repetido') 'arquivo repetido entra uma vez e a outra faixa vira faltante'
+    Assert-Case 'duas ADQUIRIDAS no mesmo arquivo' @($T1, $T4) @("${T3}:arquivo_repetido")
+    # Nenhuma com arquivo pronto: prévia e resultado com zero, e todas listadas como faltantes.
+    [void](Set-CurationLink -TrackId $T1 -Path $file1 -Method manual -Confidence baixa)
+    [void](Set-CurationLink -TrackId $T3 -Path $file1 -Method manual -Confidence baixa)
+    [void](Set-CurationLink -TrackId $T4 -Path $file4 -Method manual -Confidence baixa)
+    Assert-Case 'nenhuma ADQUIRIDA' @() @("${T1}:vinculo_revisar", "${T3}:vinculo_revisar", "${T4}:vinculo_revisar")
+    [void](Set-CurationLink -TrackId $T1 -Path $file1 -Method manual -Confidence alta)
+    [void](Set-CurationLink -TrackId $T4 -Path $file4 -Method manual -Confidence alta)
     Assert-True ((Resolve-CurationPlaylistFiles -TrackIds @() -Curation $curation).Tracks.Count -eq 0) 'lista vazia: nada a resolver'
+    Assert-True ((Measure-CurationPlaylistFiles -TrackIds @()).Total -eq 0) 'prévia de lista vazia'
 
     # 5. M3U8 gerado com o Export-TracksM3U8: ordem da lista, UTF-8 sem BOM, uma linha por campo (CRLF).
     $resolved = Resolve-CurationPlaylistFiles -TrackIds @($T4, $T1) -Curation $curation
@@ -205,7 +244,35 @@ try {
     $actualText = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
     Assert-True ($actualText -ceq $expectedText) "M3U8 igual ao texto esperado (veio: $($actualText.Replace("`r`n", ' | ')))"
 
-    Write-Output 'CURADORIA GERAR PLAYLIST OK: quatro origens, ordem ordinal do CuePoint (posição, tamanhos, empates), nome provisório, arquivos lidos, só URN, faltantes com motivo, arquivo repetido e M3U8 esperado'
+    # 6. Nome do arquivo M3U8: nome que já é válido fica igual; nome alterado para virar arquivo ganha um
+    #    sufixo fixo do nome original, então nomes diferentes nunca caem no mesmo arquivo.
+    $exports = Join-Path $testRoot 'Exports Nomes'
+    [IO.Directory]::CreateDirectory($exports) | Out-Null
+    Assert-True ((Get-CurationPlaylistFileName -Name 'CuePoint — Pesquisa Sintética A' -Folder $exports) -ceq 'CuePoint — Pesquisa Sintética A.m3u8') 'nome válido não muda'
+    $slash = Get-CurationPlaylistFileName -Name 'Set A/B' -Folder $exports
+    $colon = Get-CurationPlaylistFileName -Name 'Set A:B' -Folder $exports
+    Assert-True ($slash -cne $colon -and $slash -match '^Set A-B \[[0-9a-f]{8}\]\.m3u8$' -and $colon -match '^Set A-B \[[0-9a-f]{8}\]\.m3u8$') "barra e dois-pontos geram arquivos diferentes (veio: $slash / $colon)"
+    Assert-True ((Get-CurationPlaylistFileName -Name 'Set A/B' -Folder $exports) -ceq $slash) 'o mesmo nome dá sempre o mesmo arquivo'
+    $plain = Get-CurationPlaylistFileName -Name 'Set A-B' -Folder $exports
+    Assert-True ($plain -ceq 'Set A-B.m3u8' -and $plain -cne $slash) 'nome que já tem hífen não colide com o alterado'
+    $long1 = ('x' * 80) + ' Pico'; $long2 = ('x' * 80) + ' Aquecimento'
+    $fileLong1 = Get-CurationPlaylistFileName -Name $long1 -Folder $exports; $fileLong2 = Get-CurationPlaylistFileName -Name $long2 -Folder $exports
+    Assert-True ($fileLong1 -cne $fileLong2 -and $fileLong1.Length -le 96 -and $fileLong2.Length -le 96) "nomes longos cortados em 80 geram arquivos diferentes (veio: $($fileLong1.Length) / $($fileLong2.Length))"
+    Assert-True ((Get-CurationPlaylistFileName -Name $long1 -Folder $exports) -ceq $fileLong1) 'nome longo também é estável'
+    # Maiúsculas: no Windows "Pico" e "pico" seriam o mesmo arquivo. O nome que já está na pasta continua o
+    # mesmo; o outro ganha o sufixo.
+    [IO.File]::WriteAllText((Join-Path $exports 'Set Pico.m3u8'), '#EXTM3U')
+    Assert-True ((Get-CurationPlaylistFileName -Name 'Set Pico' -Folder $exports) -ceq 'Set Pico.m3u8') 'gerar de novo a mesma playlist reescreve o mesmo arquivo'
+    $lower = Get-CurationPlaylistFileName -Name 'set pico' -Folder $exports
+    Assert-True ($lower -match '^set pico \[[0-9a-f]{8}\]\.m3u8$') "nome igual só nas maiúsculas não sobrescreve o outro (veio: $lower)"
+    $written = @{}
+    foreach ($candidate in @('Set A/B', 'Set A:B', 'Set A-B', $long1, $long2, 'Set Pico', 'set pico')) {
+        $fileName = Get-CurationPlaylistFileName -Name $candidate -Folder $exports
+        Assert-True (-not $written.ContainsKey($fileName.ToUpperInvariant())) "nomes diferentes, arquivos diferentes ($($written.Count + 1))"
+        $written[$fileName.ToUpperInvariant()] = $candidate
+    }
+
+    Write-Output 'CURADORIA GERAR PLAYLIST OK: quatro origens, ordem ordinal do CuePoint (posição, tamanhos, empates), nome provisório, arquivos lidos, só URN, faltantes com motivo, vínculo a revisar fora da playlist (antes, depois, sozinho), prévia igual ao resultado, arquivo repetido, M3U8 esperado e nome de arquivo sem colisão'
 } finally {
     Remove-Item Env:ODT_DATA_ROOT -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue }
