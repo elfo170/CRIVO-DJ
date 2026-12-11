@@ -718,6 +718,7 @@ $script:CurationPlaylistSources = @('Research', 'ResearchCategory', 'Category', 
 $script:CurationPlaylistMissingLabels = [ordered]@{
     nao_adquirida    = 'não adquirida'
     arquivo_ausente  = 'arquivo ausente'
+    vinculo_revisar  = 'vínculo a revisar'
     arquivo_repetido = 'mesmo arquivo de outra música da lista'
 }
 
@@ -844,13 +845,86 @@ function Import-CurationPlaylistDependencies {
     if (-not (Get-Command -Name 'Get-AudioMetadata' -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $PSScriptRoot 'Metadata.psm1') }
 }
 
+function Get-CurationPlaylistClassification {
+    # Regra única de quem entra (usada pelo resultado e pela prévia, para as duas contarem igual):
+    # só entra a faixa ADQUIRIDA com o arquivo presente. Vínculo a revisar (confiança baixa) nunca entra,
+    # nem reserva o arquivo: na disputa pelo mesmo arquivo a dona é sempre a ADQUIRIDA, seja qual for a
+    # ordem. Duas ADQUIRIDAS no mesmo arquivo: a primeira entra, a segunda fica como arquivo_repetido.
+    # Devolve um registro por id (na ordem recebida): TrackId, Status, File (FileInfo ou $null) e Motivo
+    # ($null quando entra).
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$TrackIds)
+    $entries = [Collections.Generic.List[object]]::new()
+    if (-not $TrackIds.Count) { return ,$entries.ToArray() }
+    Import-CurationPlaylistDependencies
+    $acquisition = Get-CurationAcquisitionMap
+    $links = Get-CurationLinks
+    $usedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($trackId in $TrackIds) {
+        if ([string]::IsNullOrWhiteSpace($trackId)) { continue }
+        $status = 'nao_adquirida'
+        if ($acquisition.ContainsKey($trackId)) { $status = [string]$acquisition[$trackId] }
+        $file = $null
+        if ($status -eq 'adquirida') {
+            $path = ''
+            if ($links.ContainsKey($trackId) -and $null -ne $links[$trackId] -and $links[$trackId].ContainsKey('caminho')) { $path = [string]$links[$trackId]['caminho'] }
+            if (-not [string]::IsNullOrWhiteSpace($path)) {
+                try { $candidate = [IO.FileInfo]::new([IO.Path]::GetFullPath($path)); if ($candidate.Exists) { $file = $candidate } } catch { $file = $null }
+            }
+        }
+        $reason = $null
+        if ($status -eq 'revisar') { $reason = 'vinculo_revisar' }
+        elseif ($status -ne 'adquirida' -and $status -ne 'ausente') { $reason = 'nao_adquirida' }
+        elseif ($null -eq $file) { $reason = 'arquivo_ausente' }
+        elseif (-not $usedPaths.Add($file.FullName)) { $reason = 'arquivo_repetido' }
+        if ($reason) { $file = $null }
+        $entries.Add([pscustomobject]@{ TrackId = $trackId; Status = $status; File = $file; Motivo = $reason })
+    }
+    return ,$entries.ToArray()
+}
+
+function Measure-CurationPlaylistFiles {
+    # Contagem da prévia do diálogo, com a mesma regra do resultado (sem ler as tags dos arquivos).
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$TrackIds)
+    $entries = Get-CurationPlaylistClassification -TrackIds $TrackIds
+    $withFile = @($entries | Where-Object { $null -eq $_.Motivo }).Count
+    return [pscustomobject]@{ Total = $entries.Length; ComArquivo = $withFile; Faltantes = ($entries.Length - $withFile) }
+}
+
+function Get-CurationPlaylistFileName {
+    # Nome do arquivo M3U8 da playlist. Quando o nome precisa mudar para virar nome de arquivo (caractere
+    # proibido, espaço repetido, corte em 80), ganha um sufixo curto e fixo tirado do nome original
+    # (8 primeiros hexadecimais do SHA-256 em UTF-8): nomes diferentes não caem no mesmo arquivo, e gerar
+    # de novo a mesma playlist reescreve o mesmo arquivo. No Windows o nome não diferencia maiúsculas:
+    # se na pasta já existe um arquivo com o mesmo nome em outra caixa, o sufixo também entra.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Name, [string]$Folder = '')
+    $safe = ConvertTo-SafePathPart -Value $Name -Fallback 'CuePoint'
+    $fileName = $safe + '.m3u8'
+    $altered = -not ($safe -ceq $Name)
+    if (-not $altered -and -not [string]::IsNullOrWhiteSpace($Folder)) {
+        try {
+            $existing = Join-Path $Folder $fileName
+            if ([IO.File]::Exists($existing)) {
+                $onDisk = @([IO.DirectoryInfo]::new($Folder).GetFiles($fileName) | Where-Object { $_.Name -ieq $fileName })
+                if ($onDisk.Count -and -not ($onDisk[0].Name -ceq $fileName)) { $altered = $true }
+            }
+        } catch { $altered = $true }
+    }
+    if (-not $altered) { return $fileName }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([Text.UTF8Encoding]::new($false).GetBytes($Name)) } finally { $sha.Dispose() }
+    $suffix = (-join ($hash[0..3] | ForEach-Object { $_.ToString('x2') }))
+    return "$safe [$suffix].m3u8"
+}
+
 function Resolve-CurationPlaylistFiles {
     # Arquivos vinculados às faixas, na ordem recebida. A conferência é a mesma do Test-CurationLink
-    # (arquivo sumido procurado no histórico do CRIVO e reparado), feita de uma vez para a lista inteira.
+    # (arquivo sumido procurado no histórico do CRIVO e reparado), feita de uma vez para a lista inteira;
+    # quem entra segue Get-CurationPlaylistClassification (só ADQUIRIDA com arquivo presente).
     # Devolve { Tracks; Faltantes }:
     #   Tracks    FullName, Title, Artist, Album, Genre, Year, Bpm, Key, Bitrate e SampleRate lidos do arquivo
     #             (Get-AudioMetadata); sem título ou artista no arquivo, valem os da curadoria;
-    #   Faltantes TrackId, Titulo, Artista e Motivo (nao_adquirida, arquivo_ausente ou arquivo_repetido).
+    #   Faltantes TrackId, Titulo, Artista e Motivo (nao_adquirida, arquivo_ausente, vinculo_revisar ou
+    #             arquivo_repetido).
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$TrackIds,
         [AllowNull()]$Curation = $null,
@@ -865,28 +939,11 @@ function Resolve-CurationPlaylistFiles {
     $ordinal = [StringComparer]::Ordinal
     $info = [Collections.Generic.Dictionary[string,object]]::new($ordinal)
     foreach ($track in (Get-CurationItems $Curation 'faixas')) { if ($null -ne $track) { $info[[string](Get-CurationField $track 'id')] = $track } }
-    $acquisition = Get-CurationAcquisitionMap
-    $links = Get-CurationLinks
-    $usedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($trackId in $TrackIds) {
-        if ([string]::IsNullOrWhiteSpace($trackId)) { continue }
+    foreach ($entry in (Get-CurationPlaylistClassification -TrackIds $TrackIds)) {
+        $trackId = [string]$entry.TrackId; $status = [string]$entry.Status; $file = $entry.File
         $curated = $null; if ($info.ContainsKey($trackId)) { $curated = $info[$trackId] }
         $curatedTitle = [string](Get-CurationField $curated 'titulo'); $curatedArtist = [string](Get-CurationField $curated 'artista')
-        $status = 'nao_adquirida'
-        if ($acquisition.ContainsKey($trackId)) { $status = [string]$acquisition[$trackId] }
-        $file = $null
-        if ($status -eq 'adquirida' -or $status -eq 'revisar') {
-            $path = ''
-            if ($links.ContainsKey($trackId) -and $null -ne $links[$trackId] -and $links[$trackId].ContainsKey('caminho')) { $path = [string]$links[$trackId]['caminho'] }
-            if (-not [string]::IsNullOrWhiteSpace($path)) {
-                try { $candidate = [IO.FileInfo]::new([IO.Path]::GetFullPath($path)); if ($candidate.Exists) { $file = $candidate } } catch { $file = $null }
-            }
-        }
-        $reason = $null
-        if ($status -eq 'nao_adquirida') { $reason = 'nao_adquirida' }
-        elseif ($null -eq $file) { $reason = 'arquivo_ausente' }
-        elseif (-not $usedPaths.Add($file.FullName)) { $reason = 'arquivo_repetido' }
-        if ($reason) { $missing.Add([pscustomobject]@{ TrackId = $trackId; Titulo = $curatedTitle; Artista = $curatedArtist; Motivo = $reason }); continue }
+        if ($entry.Motivo) { $missing.Add([pscustomobject]@{ TrackId = $trackId; Titulo = $curatedTitle; Artista = $curatedArtist; Motivo = [string]$entry.Motivo }); continue }
         $metadata = Get-AudioMetadata -File $file -Settings $Settings
         $title = [string]$metadata.Title
         if (-not [bool]$metadata.HasTitleMetadata -and -not [string]::IsNullOrWhiteSpace($curatedTitle)) { $title = $curatedTitle }
@@ -901,4 +958,4 @@ function Resolve-CurationPlaylistFiles {
     return $result
 }
 
-Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration, Get-CurationResearchSummary, Get-CurationResearchTracks, Get-CurationAllTracks, Get-CurationCategoryList, Get-CurationTrackUrl, Get-CurationSafeCoverUrl, Get-CurationTrackUrn, ConvertTo-SoundCloudApiTrackUrl, Get-CurationEffectiveLink, New-CurationDownloadRequests, Copy-CurationIdentity, Get-CurationOutputFolder, Get-CurationDownloadExclusionLabel, Get-CurationPlaylistTrackIds, Resolve-CurationPlaylistFiles, Get-CurationPlaylistName, Get-CurationPlaylistMissingLabel
+Export-ModuleMember -Function Get-CrivoUuidV5, Get-CrivoTrackId, ConvertTo-NormalizedSoundCloudUrl, Get-CurationSettings, Get-CrivoCurationFolder, Get-CrivoCurationPath, Write-CurationJsonAtomic, ConvertTo-CurationJson, Get-CrivoCuration, Save-CrivoCuration, Clear-CrivoCuration, Get-CurationResearchSummary, Get-CurationResearchTracks, Get-CurationAllTracks, Get-CurationCategoryList, Get-CurationTrackUrl, Get-CurationSafeCoverUrl, Get-CurationTrackUrn, ConvertTo-SoundCloudApiTrackUrl, Get-CurationEffectiveLink, New-CurationDownloadRequests, Copy-CurationIdentity, Get-CurationOutputFolder, Get-CurationDownloadExclusionLabel, Get-CurationPlaylistTrackIds, Resolve-CurationPlaylistFiles, Measure-CurationPlaylistFiles, Get-CurationPlaylistFileName, Get-CurationPlaylistName, Get-CurationPlaylistMissingLabel
