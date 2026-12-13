@@ -203,7 +203,7 @@ if (Test-Path -LiteralPath $iconPath) {
 }
 
 $controlNames = @(
-    'TitleBar','MinimizeButton','CloseButton','MainTabs',
+    'TitleBar','MinimizeButton','CloseButton','MainTabs','CurationTab','DownloadTab','OrganizeTab','AuditTab','ToolkitTab',
     'SourceText','ChooseFolderButton','OrganizerOptionsScroll','ConfigPanel','ModeDate','ModeGenre','ModeDateGenre','ModeGenreBpm',
     'DestinationSame','DestinationOther',
     'FolderPatternText','CustomizeFolderCheck','TemplateVariablesButton','RenameFilesCheck','DetectDuplicatesCheck','OnlyAudioCheck','CreateReportCheck','CreateRestoreCheck',
@@ -714,30 +714,34 @@ function Update-DownloadStatus {
     } catch { $script:DownloadFolderTrackCount=0;$DownloadStatusText.Text='Pasta de downloads ainda não disponível.' }
 }
 
+# As abas principais são comparadas pela referência (x:Name no XAML), nunca pela posição: mudar a ordem não quebra o app.
+function Test-MainTabSelected([Windows.Controls.TabItem]$Tab) { return [object]::ReferenceEquals($MainTabs.SelectedItem,$Tab) }
+
 function Update-ContextInformation {
-    switch([int]$MainTabs.SelectedIndex){
-        0 {
+    $selectedTab=$MainTabs.SelectedItem;$selectedTabName=if($selectedTab -is [Windows.Controls.TabItem]){[string]$selectedTab.Name}else{''}
+    switch -CaseSensitive ($selectedTabName){
+        'DownloadTab' {
             Update-DownloadStatus
             $active=@($script:DownloadQueue|Where-Object{$_.Status -in @('Baixando','Analisando','Expandindo','Pendente')}).Count
             $StatusText.Text="BAIXAR • $($script:DownloadFolderTrackCount) TRACK(S) NA PASTA • $active EM ANDAMENTO"
         }
-        1 {
+        'OrganizeTab' {
             Update-Dashboard
             if(-not(Test-Path -LiteralPath $SourceText.Text -PathType Container)){$StatusText.Text='ORGANIZAR • ESCOLHA A PASTA DE ORIGEM'}
             elseif(-not$script:DestinationChosen){$StatusText.Text="ORGANIZAR • $($script:Tracks.Count) TRACK(S) ANALISADAS • ESCOLHA O DESTINO"}
             elseif(-not$script:Plan){$StatusText.Text="ORGANIZAR • $($script:Tracks.Count) TRACK(S) ANALISADAS • RECALCULANDO PLANO"}
             else{$ready=@($script:Plan.Items|Where-Object Status -eq 'Ready').Count;$StatusText.Text="ORGANIZAR • $($script:Tracks.Count) TRACK(S) ANALISADAS • $ready PRONTA(S)"}
         }
-        2 {
+        'AuditTab' {
             if($script:RekordboxAudit){$StatusText.Text="AUDITORIA • $($script:RekordboxAudit.Total) TRACK(S) • $($script:RekordboxAudit.Problems) PROBLEMA(S) ENCONTRADO(S)"}
             elseif($script:AuditMode -eq 'Usb'){$StatusText.Text='AUDITORIA • ESCOLHA O PENDRIVE E CLIQUE EM VERIFICAR'}
             else{$StatusText.Text='AUDITORIA • CLIQUE EM ESCANEAR BIBLIOTECA'}
         }
-        3 {
+        'ToolkitTab' {
             if($script:UsbHealthReport){$StatusText.Text="KIT DE FERRAMENTAS USB • $($script:UsbHealthReport.Overall.ToUpperInvariant())"}
             else{$StatusText.Text='KIT DE FERRAMENTAS USB • ESCOLHA UM DISPOSITIVO PARA O DIAGNÓSTICO SOMENTE LEITURA'}
         }
-        4 {
+        'CurationTab' {
             if($script:CurationLoadError){$StatusText.Text='PESQUISAS • A CURADORIA IMPORTADA ESTÁ ILEGÍVEL • IMPORTE O BACKUP DE NOVO'}
             elseif($null -eq $script:Curation){$StatusText.Text='PESQUISAS • IMPORTE UM BACKUP DO CUEPOINT'}
             else{$researches=Get-CurationResearchSummary -Curation $script:Curation -IncludeArchived:([bool]$CurationShowArchivedCheck.IsChecked);$approved=0;foreach($research in $researches){$approved+=[int]$research.Aprovadas};$StatusText.Text="PESQUISAS • $($researches.Count) PESQUISA(S) • $approved APROVADA(S)"}
@@ -1864,7 +1868,7 @@ function Invoke-CurationDownloadApproved {
     foreach($request in $requests){$script:DownloadQueue.Add($request)}
     $DownloadQueueGrid.Items.Refresh()
     $DownloadStatusText.Text="$($requests.Count) música(s) da pesquisa na lista. Clique em Iniciar download para começar."
-    $MainTabs.SelectedIndex=0;Update-ContextInformation
+    $MainTabs.SelectedItem=$DownloadTab;Update-ContextInformation
     return $requests.Count
 }
 
@@ -2321,7 +2325,7 @@ $FavoritesButton.Add_Click({Choose-FavoriteFolder})
 $DashboardButton2.Add_Click({Show-LibraryDashboard})
 $ExportConfigButton.Add_Click({Export-Configuration}); $ImportConfigButton.Add_Click({Import-Configuration})
 $InboxButton.Add_Click({Open-ODTInbox})
-$ImportInboxButton.Add_Click({if(Import-ODTInbox){$MainTabs.SelectedIndex=1}})
+$ImportInboxButton.Add_Click({if(Import-ODTInbox){$MainTabs.SelectedItem=$OrganizeTab}})
 $StartDownloadButton.Add_Click({Start-DownloadUrls})
 $AddDownloadLinkButton.Add_Click({if((Add-DownloadLinksToGrid -Text $DownloadUrlText.Text)-gt 0){$DownloadUrlText.Clear()}})
 $DownloadUrlText.Add_KeyDown({param($s,$e);if($e.Key -eq [Windows.Input.Key]::Enter){if((Add-DownloadLinksToGrid -Text $DownloadUrlText.Text)-gt 0){$DownloadUrlText.Clear()};$e.Handled=$true}})
@@ -2373,9 +2377,9 @@ $PreviewGrid.Add_CellEditEnding({
 })
 $window.Add_DragOver({param($s,$e);if($e.Data.GetDataPresent([Windows.DataFormats]::FileDrop)){$e.Effects=[Windows.DragDropEffects]::Copy}else{$e.Effects=[Windows.DragDropEffects]::None};$e.Handled=$true})
 $window.Add_Drop({param($s,$e);$paths=@($e.Data.GetData([Windows.DataFormats]::FileDrop));if($paths.Count -and (Test-Path -LiteralPath $paths[0] -PathType Container)){Load-SourceFolder -Path $paths[0]}})
-$window.Add_PreviewKeyDown({param($s,$e);if($MainTabs.SelectedIndex -eq 0 -and -not$DownloadUrlText.IsKeyboardFocusWithin -and $e.Key -eq [Windows.Input.Key]::V -and [Windows.Input.Keyboard]::Modifiers.HasFlag([Windows.Input.ModifierKeys]::Control)){try{if([Windows.Clipboard]::ContainsText()){if((Add-DownloadLinksToGrid -Text ([Windows.Clipboard]::GetText())) -gt 0){$e.Handled=$true}}}catch{Write-AppLog -Message $_.Exception.ToString() -Level WARN}}})
-$MainTabs.Add_SelectionChanged({param($s,$e);if($e.OriginalSource -eq $MainTabs){Update-ContextInformation;if($MainTabs.SelectedIndex -eq 4){Update-CurationAcquisitionView;Show-CurationLoadWarning}}})
-$window.Add_Activated({Update-ContextInformation;if($MainTabs.SelectedIndex -eq 4){Update-CurationAcquisitionView}})
+$window.Add_PreviewKeyDown({param($s,$e);if((Test-MainTabSelected $DownloadTab) -and -not$DownloadUrlText.IsKeyboardFocusWithin -and $e.Key -eq [Windows.Input.Key]::V -and [Windows.Input.Keyboard]::Modifiers.HasFlag([Windows.Input.ModifierKeys]::Control)){try{if([Windows.Clipboard]::ContainsText()){if((Add-DownloadLinksToGrid -Text ([Windows.Clipboard]::GetText())) -gt 0){$e.Handled=$true}}}catch{Write-AppLog -Message $_.Exception.ToString() -Level WARN}}})
+$MainTabs.Add_SelectionChanged({param($s,$e);if($e.OriginalSource -eq $MainTabs){Update-ContextInformation;if(Test-MainTabSelected $CurationTab){Update-CurationAcquisitionView;Show-CurationLoadWarning}}})
+$window.Add_Activated({Update-ContextInformation;if(Test-MainTabSelected $CurationTab){Update-CurationAcquisitionView}})
 
 $DownloadQueueGrid.ItemsSource=$script:DownloadQueue
 $script:DownloadTimer=New-Object Windows.Threading.DispatcherTimer;$script:DownloadTimer.Interval=[TimeSpan]::FromMilliseconds(700)
@@ -2432,7 +2436,7 @@ $script:DownloadTimer.Add_Tick({
             try{$currentRoot=Get-ODTDownloadPath;if(-not(Test-Path -LiteralPath $currentRoot -PathType Container)){[IO.Directory]::CreateDirectory($currentRoot)|Out-Null};$request.OutputFolder=$currentRoot;$outputRoot=Get-CurationOutputFolder -Root $currentRoot -Item $request;$request.OutputFolder=$outputRoot;$initialSource=if($request.PSObject.Properties['Artist'] -and $request.Artist){[string]$request.Artist}else{[string]$request.Source};$provider=if($request.PSObject.Properties['Artist']){[string]$request.Source}else{''};$thumbnail=if($request.PSObject.Properties['Thumbnail']){[string]$request.Thumbnail}else{''};if($request.PSObject.Properties['SpotifySourceUrl'] -and $request.SpotifySourceUrl){$started=Start-ODTSpotifySourceResolver -SpotifyUrl ([string]$request.SpotifySourceUrl) -OutputRoot $outputRoot -SpotifyEnginePath $spotifyEngine -DownloadEnginePath $engine -FFmpegPath $ffmpeg -Quality '320' -Title ([string]$request.Title) -Artist $initialSource -Duration ([string]$request.Duration) -Thumbnail $thumbnail}else{$started=Start-ODTDownload -Url $request.DownloadUrl -DisplayUrl $request.Url -InitialTitle $request.Title -InitialSource $initialSource -Provider $provider -InitialDuration $request.Duration -InitialThumbnail $thumbnail -OutputRoot $outputRoot -EnginePath $engine -FFmpegPath $ffmpeg -Quality '320'};Copy-CurationIdentity -From $request -To $started;$started.IsSelected=$true;$script:DownloadQueue[$i]=$started;$activeDownloads++}catch{$request.Status='Falhou';$request.Progress='0%';$request.ProgressValue=0;if($_.Exception -is [IO.FileNotFoundException]){$request.Detail=$_.Exception.Message;Write-AppLog -Message $_.Exception.Message -Level ERROR}else{$request.Detail="Não foi possível iniciar no destino selecionado: $($_.Exception.Message)";Write-AppLog -Message $_.Exception.ToString() -Level ERROR}}
         }
         $active=@($script:DownloadQueue|Where-Object{$_.Status -in @('Baixando','Buscando fonte','Analisando','Expandindo','Pendente')}).Count;$done=@($script:DownloadQueue|Where-Object{$_.Status -eq 'Concluido'}).Count;$failed=@($script:DownloadQueue|Where-Object{$_.Status -in @('Falhou','Link privado')}).Count
-        $DownloadQueueGrid.Items.Refresh();$DownloadStatusText.Text="$active em andamento | $done concluído(s) | $failed falha(s)";if($MainTabs.SelectedIndex -eq 0){$StatusText.Text="BAIXAR • $active EM ANDAMENTO • $done CONCLUÍDA(S) • $failed FALHA(S)"};if($active -eq 0 -and -not @($script:DownloadQueue|Where-Object{$_.Status -in @('Buscando fonte','Analisando','Expandindo','Pendente')}).Count){$script:DownloadStartRequested=$false;$script:DownloadTimer.Stop();Update-ContextInformation}
+        $DownloadQueueGrid.Items.Refresh();$DownloadStatusText.Text="$active em andamento | $done concluído(s) | $failed falha(s)";if(Test-MainTabSelected $DownloadTab){$StatusText.Text="BAIXAR • $active EM ANDAMENTO • $done CONCLUÍDA(S) • $failed FALHA(S)"};if($active -eq 0 -and -not @($script:DownloadQueue|Where-Object{$_.Status -in @('Buscando fonte','Analisando','Expandindo','Pendente')}).Count){$script:DownloadStartRequested=$false;$script:DownloadTimer.Stop();Update-ContextInformation}
     }catch{
         $diagnostic=$_.Exception.ToString()
         if($_.InvocationInfo -and $_.InvocationInfo.PositionMessage){$diagnostic+="`n$($_.InvocationInfo.PositionMessage)"}
@@ -2475,7 +2479,7 @@ Update-ODTEnvironmentStatus|Out-Null
 Initialize-CurationView
 if ($ValidateOnly) {
     if (-not $window.Icon) { throw 'O ícone próprio do CRIVO DJ não foi carregado na janela.' }
-    $tabOrder=@($MainTabs.Items|ForEach-Object{[string]$_.Header}) -join '|';if($tabOrder -ne 'BAIXAR|ORGANIZAR|AUDITORIA|KIT DE FERRAMENTAS USB|PESQUISAS'){throw "Ordem de abas inválida: $tabOrder"}
+    $tabOrder=@($MainTabs.Items|ForEach-Object{[string]$_.Header}) -join '|';if($tabOrder -cne 'PESQUISAS|BAIXAR|ORGANIZAR|AUDITORIA|KIT DE FERRAMENTAS USB'){throw "Ordem de abas inválida: $tabOrder"};if(-not(Test-MainTabSelected $DownloadTab)){throw 'O app deve abrir na aba BAIXAR.'}
     foreach($curationControl in @('CurationRoot','CurationImportButton','CurationForgetButton','CurationSourceText','CurationResearchGrid','CurationShowArchivedCheck','CurationTabCombo','CurationCategoryList','CurationSearchText','CurationTracksGrid','CurationOpenButton','CurationSummaryText','CurationOnlyNotAcquiredCheck','CurationLinkButton','CurationUnlinkButton','CurationDownloadButton','CurationPlaylistButton')){if(-not(Get-Variable -Name $curationControl -Scope Script -ValueOnly -ErrorAction SilentlyContinue)){throw "Controle da aba Pesquisas não foi carregado: $curationControl"}}
     $curationHeaders=@($CurationTracksGrid.Columns|ForEach-Object{[string]$_.Header});foreach($header in @('MÚSICA','ARTISTA','CATEGORIAS','DECISÃO','PROVISÓRIA','CONFLITO','AQUISIÇÃO')){if($curationHeaders -notcontains $header){throw "A coluna '$header' da aba Pesquisas não foi carregada."}}
     $curationTabs=@($CurationTabCombo.Items|ForEach-Object{[string]$_.Tag}) -join '|';if($curationTabs -ne 'Aprovadas|Rejeitadas|Pendentes|Todas'){throw "Opções da aba Pesquisas inválidas: $curationTabs"}
@@ -2521,7 +2525,7 @@ if ($ValidateOnly) {
         $curationValidationRoot=Join-Path ([IO.Path]::GetTempPath()) ('CRIVO-Validation-Curation-'+[guid]::NewGuid().ToString('N'))
         try{
             $env:ODT_DATA_ROOT=$curationValidationRoot;[IO.Directory]::CreateDirectory($curationValidationRoot)|Out-Null
-            $MainTabs.SelectedIndex=4;Initialize-CurationView;Update-ContextInformation
+            $MainTabs.SelectedItem=$CurationTab;Initialize-CurationView;Update-ContextInformation
             if($CurationForgetButton.IsEnabled -or $CurationOpenButton.IsEnabled -or $CurationPlaylistButton.IsEnabled -or $CurationResearchGrid.Items.Count -or $CurationTracksGrid.Items.Count -or $StatusText.Text -ne 'PESQUISAS • IMPORTE UM BACKUP DO CUEPOINT' -or -not$CurationSummaryText.Text.StartsWith('Importe um backup do CuePoint')){throw 'O estado vazio da aba Pesquisas não foi exibido.'}
             # Backup encontrado: CANCELAR não importa nada; IMPORTAR ESTE importa o mais recente da pasta.
             $curationBackupFolder=Join-Path $curationValidationRoot 'BackupsCuePoint';[IO.Directory]::CreateDirectory($curationBackupFolder)|Out-Null
@@ -2563,8 +2567,8 @@ if ($ValidateOnly) {
             $queueBefore=$script:DownloadQueue.Count;$CurationTracksGrid.SelectedIndex=-1
             $expectedDownload=New-CurationDownloadRequests -Curation $script:Curation -ResearchId ([string]$selectedResearch.Id) -DownloadRoot (Get-ODTDownloadPath) -Queue @($script:DownloadQueue) -Acquisition $script:CurationAcquisition -CurationSettings (Get-CurationSettings -Settings $script:Settings)
             $addedDownloads=Invoke-CurationDownloadApproved -Confirmed -Quiet
-            if($addedDownloads -lt 1 -or $addedDownloads -ne @($expectedDownload.Requests).Count -or $script:DownloadQueue.Count -ne ($queueBefore+$addedDownloads) -or $MainTabs.SelectedIndex -ne 0 -or $script:DownloadTimer.IsEnabled -or @($script:DownloadQueue|Where-Object{$_.PSObject.Properties['CurationTrackId'] -and ($_.Status -ne 'Pronto' -or [string]$_.CurationResearchId -ne [string]$selectedResearch.Id)}).Count){throw 'BAIXAR APROVADAS deve só acrescentar pedidos prontos à fila, sem começar o download.'}
-            $MainTabs.SelectedIndex=4
+            if($addedDownloads -lt 1 -or $addedDownloads -ne @($expectedDownload.Requests).Count -or $script:DownloadQueue.Count -ne ($queueBefore+$addedDownloads) -or -not(Test-MainTabSelected $DownloadTab) -or $script:DownloadTimer.IsEnabled -or @($script:DownloadQueue|Where-Object{$_.PSObject.Properties['CurationTrackId'] -and ($_.Status -ne 'Pronto' -or [string]$_.CurationResearchId -ne [string]$selectedResearch.Id)}).Count){throw 'BAIXAR APROVADAS deve só acrescentar pedidos prontos à fila, sem começar o download.'}
+            $MainTabs.SelectedItem=$CurationTab
             if((Invoke-CurationDownloadApproved -Confirmed -Quiet) -ne 0 -or $script:DownloadQueue.Count -ne ($queueBefore+$addedDownloads)){throw 'Repetir BAIXAR APROVADAS não pode duplicar a fila.'}
             for($queueIndex=$script:DownloadQueue.Count-1;$queueIndex -ge $queueBefore;$queueIndex--){$script:DownloadQueue.RemoveAt($queueIndex)}
             # GERAR PLAYLIST: M3U8 na pasta Exports só com as músicas que têm arquivo, na ordem do CuePoint, e
@@ -2630,8 +2634,8 @@ if ($ValidateOnly) {
         }
         Initialize-CurationView
     }
-    foreach($context in @(@(0,'BAIXAR'),@(1,'ORGANIZAR'),@(2,'AUDITORIA'),@(3,'KIT DE FERRAMENTAS USB'),@(4,'PESQUISAS'))){$MainTabs.SelectedIndex=[int]$context[0];Update-ContextInformation;if(-not$StatusText.Text.StartsWith([string]$context[1])){throw "O rodapé não acompanhou a aba $($context[1])."}}
-    $MainTabs.SelectedIndex=0
+    foreach($context in @(@($CurationTab,'PESQUISAS'),@($DownloadTab,'BAIXAR'),@($OrganizeTab,'ORGANIZAR'),@($AuditTab,'AUDITORIA'),@($ToolkitTab,'KIT DE FERRAMENTAS USB'))){$MainTabs.SelectedItem=$context[0];Update-ContextInformation;if(-not$StatusText.Text.StartsWith([string]$context[1])){throw "O rodapé não acompanhou a aba $($context[1])."}}
+    $MainTabs.SelectedItem=$DownloadTab
     Write-Output 'VALIDATION OK'; $window.Close(); return
 }
 $DownloadDestinationText.Text=Get-ODTDownloadPath
@@ -2700,7 +2704,7 @@ if($MarketingScreenshots){
     $DownloadQueueGrid.ItemsSource=$demoDownloads
     $DownloadDestinationText.Text='C:\Music\CRIVO DJ\Downloads'
     $DownloadStatusText.Text='2 concluídas • 1 em andamento • 1 pronta para baixar'
-    $MainTabs.SelectedIndex=0;Update-ContextInformation
+    $MainTabs.SelectedItem=$DownloadTab;Update-ContextInformation
     $StatusText.Text='BAIXAR • 4 TRACKS NA FILA • 1 EM ANDAMENTO'
 
     $window.Show();Pump-Ui
@@ -2727,7 +2731,7 @@ if($MarketingScreenshots){
     $SendRekordboxCheck.IsChecked=$true;$OrganizerPlaylistNameText.Text='Pesquisa Outubro — Organizado'
     $RekordboxExeText.Text='C:\Program Files\rekordbox\rekordbox.exe'
     $ApplyButton.IsEnabled=$true;$EditTrackMetadataButton.IsEnabled=$true
-    $MainTabs.SelectedIndex=1;Update-ContextInformation
+    $MainTabs.SelectedItem=$OrganizeTab;Update-ContextInformation
     $TotalCount.Text='6';$GenreLabel1.Text='TRACKS COM DADOS FALTANTES';$ReadyCount.Text='3';$GenreCounter1.Visibility='Visible'
     $GenreCounter2.Visibility='Collapsed';$GenreCounter3.Visibility='Collapsed'
     $StatusText.Text='ORGANIZAR • 6 TRACKS • PLANO PRONTO PARA REVISÃO'
@@ -2777,7 +2781,7 @@ if($MarketingScreenshots){
     $AuditCollectionCount.Text='7';$AuditMissingCount.Text='1';$AuditQualityCount.Text='1';$AuditDataCount.Text='2';$AuditDuplicateCount.Text='1'
     $AuditFilterCombo.SelectedIndex=0;$ExportRekordboxAuditButton.IsEnabled=$true
     $AuditReadOnlyText.Text='A verificação é somente leitura. Nenhuma alteração é aplicada automaticamente.'
-    $MainTabs.SelectedIndex=2;Update-ContextInformation
+    $MainTabs.SelectedItem=$AuditTab;Update-ContextInformation
     $StatusText.Text='AUDITORIA • 7 TRACKS • 5 PONTOS PARA REVISÃO'
     Save-MarketingScreenshot '03-auditoria-rekordbox.png'
 
@@ -2797,7 +2801,7 @@ if($MarketingScreenshots){
     $ToolkitOverallText.Text='Dispositivo utilizável com pontos para revisar'
     $ToolkitLimitText.Text='Diagnóstico concluído em modo somente leitura • 728 tracks verificadas'
     $ToolkitExportButton.IsEnabled=$true
-    $MainTabs.SelectedIndex=3;$ToolkitSubTabs.SelectedIndex=0;Update-ContextInformation
+    $MainTabs.SelectedItem=$ToolkitTab;$ToolkitSubTabs.SelectedIndex=0;Update-ContextInformation
     $StatusText.Text='KIT USB • DIAGNÓSTICO CONCLUÍDO • 3 PONTOS DE ATENÇÃO'
     Save-MarketingScreenshot '04-kit-usb-diagnostico.png'
 
