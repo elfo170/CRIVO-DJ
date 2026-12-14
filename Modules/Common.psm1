@@ -29,10 +29,13 @@ function ConvertTo-SafePathPart {
     if ([string]::IsNullOrWhiteSpace($Value)) { return $Fallback }
     $result = $Value.Trim() -replace '[<>:"/\\|?*]', '-'
     $result = $result -replace '\s+', ' '
+    # Caracteres de controle não valem em nome de arquivo no Windows: saem (sem deixar espaço duplo).
+    if ($result -match '\p{Cc}') { $result = ($result -replace '\p{Cc}', '') -replace ' {2,}', ' ' }
     $result = $result.Trim(' ', '.')
     if ($result -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') { $result = "_$result" }
     if ([string]::IsNullOrWhiteSpace($result)) { return $Fallback }
-    if ($result.Length -gt 80) { $result = $result.Substring(0, 80).Trim() }
+    # Depois do corte, o fim também não pode ser espaço nem ponto (o Windows remove o ponto final).
+    if ($result.Length -gt 80) { $result = $result.Substring(0, 80).Trim(' ', '.') }
     return $result
 }
 

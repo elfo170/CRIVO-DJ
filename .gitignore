@@ -48,6 +48,9 @@ lib/Chromaprint/*.exe
 Thumbs.db
 desktop.ini
 
-# Arquivos de planejamento
+# Documentações de desenvolvimento
 analise-integracao.md
 planejamento-mvp.md
+# Instalador (.msi gerado por Installer/Build-Installer.ps1)
+*.msi
+*.wixpdb

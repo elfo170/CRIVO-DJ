@@ -64,10 +64,34 @@ try{
     $metadataUpdate=Invoke-HelperJson -Payload @{operation='update_metadata';databasePath=$sandboxDatabase;trackID=[string]$sandboxContent[0].trackID;metadata=@{title='CRIVO Sandbox Atualizada';artist='MANELZ0RD';album='CRIVO Tests Updated';genre='Deep House';bpm=126;key='9A';year='2025'}} -Name 'update-metadata'
     if([string]$metadataUpdate.metadata.title -ne 'CRIVO Sandbox Atualizada' -or [string]$metadataUpdate.metadata.genre -ne 'Deep House' -or [int]$metadataUpdate.metadata.bpm -ne 126 -or [string]$metadataUpdate.metadata.key -ne 'Em'){throw 'A escrita manual de metadata não foi confirmada no banco da cópia.'}
 
+    # GERAR PLAYLIST (FEAT 5): playlist de uma pesquisa da fixture do CuePoint, com os arquivos vinculados
+    # resolvidos pelo Curation.psm1 e o mesmo payload do Write-RekordboxPlaylistDirect, gravada só na cópia.
+    # Repetir não duplica: o helper só acrescenta o que falta.
+    $previousDataRoot=$env:ODT_DATA_ROOT;$env:ODT_DATA_ROOT=Join-Path $sandbox 'Dados'
+    try{
+        foreach($module in @('Common','History','Curation','CuePointImport','CurationLinks','Metadata')){Import-Module (Join-Path $app "Modules\$module.psm1") -Force}
+        $converted=ConvertTo-CrivoCuration -Backup (Read-CuePointBackup -Path (Join-Path $PSScriptRoot 'Fixtures\CuePoint\backup-valido.json'))
+        [void](Save-CrivoCuration -Curation $converted.Curation);$curation=Get-CrivoCuration
+        $ids=Get-CurationPlaylistTrackIds -Curation $curation -Source Research -ResearchId '20000000-0000-4000-8000-000000000001'
+        if($ids.Count -lt 3){throw 'A pesquisa da fixture deveria ter ao menos três aprovadas.'}
+        foreach($index in 0..1){$wav=Join-Path $sandbox "CRIVO Sandbox Pesquisa $index.wav";New-SilentTestWav -Path $wav;[void](Set-CurationLink -TrackId $ids[$index] -Path $wav -Method manual -Confidence alta)}
+        $resolved=Resolve-CurationPlaylistFiles -TrackIds $ids -Curation $curation
+        if(@($resolved.Tracks).Count -ne 2 -or @($resolved.Faltantes).Count -ne ($ids.Count-2)){throw 'Os arquivos da pesquisa não foram resolvidos como esperado.'}
+        $researchTracks=@($resolved.Tracks|ForEach-Object{[ordered]@{path=[string]$_.FullName;title=[string]$_.Title;artist=[string]$_.Artist;album=[string]$_.Album;genre=[string]$_.Genre;bpm=$(if($_.Bpm){[double]$_.Bpm}else{0});key=[string]$_.Key;year=[string]$_.Year;bitrate=$(if($_.Bitrate){[int]$_.Bitrate}else{0});sampleRate=$(if($_.SampleRate){[int]$_.SampleRate}else{0})}})
+        $researchPayload=@{databasePath=$sandboxDatabase;playlistName=('CRIVO SANDBOX PESQUISA '+[guid]::NewGuid().ToString('N').Substring(0,8));tracks=$researchTracks}
+        $researchFirst=Invoke-HelperJson -Payload $researchPayload -Name 'research-first'
+        if([int]$researchFirst.tracksInPlaylist -ne 2 -or [int]$researchFirst.tracksAddedToPlaylist -ne 2){throw 'A playlist da pesquisa não foi criada com as duas músicas na cópia do banco.'}
+        $researchSecond=Invoke-HelperJson -Payload $researchPayload -Name 'research-second'
+        if([int]$researchSecond.tracksInPlaylist -ne 2 -or [int]$researchSecond.tracksAddedToPlaylist -ne 0){throw 'Gerar de novo a playlist da pesquisa duplicou músicas.'}
+        $researchAudit=Invoke-HelperJson -Payload @{operation='audit';databasePath=$sandboxDatabase} -Name 'research-audit'
+        $researchPlaylist=@($researchAudit.playlists|Where-Object name -eq $researchPayload.playlistName)
+        if($researchPlaylist.Count -ne 1 -or [int]$researchPlaylist[0].trackCount -ne 2){throw 'A playlist da pesquisa não apareceu na auditoria da cópia do banco.'}
+    }finally{if($null -eq $previousDataRoot){Remove-Item Env:ODT_DATA_ROOT -ErrorAction SilentlyContinue}else{$env:ODT_DATA_ROOT=$previousDataRoot}}
+
     $afterHash=(Get-FileHash -LiteralPath $realDatabase -Algorithm SHA256).Hash
     $afterTime=(Get-Item -LiteralPath $realDatabase).LastWriteTimeUtc
     if($beforeHash -ne $afterHash -or $beforeTime -ne $afterTime){throw 'O banco real foi alterado durante o teste isolado.'}
-    Write-Output "REKORDBOX SANDBOX OK: $($initialAudit.tracks.Count) tracks lidas; playlist criada, reaberta e sem duplicação; banco real intacto."
+    Write-Output "REKORDBOX SANDBOX OK: $($initialAudit.tracks.Count) tracks lidas; playlist criada, reaberta e sem duplicação; playlist de pesquisa gravada e repetida sem duplicar; banco real intacto."
 }finally{
     if(Test-Path -LiteralPath $sandbox){
         [GC]::Collect();[GC]::WaitForPendingFinalizers()

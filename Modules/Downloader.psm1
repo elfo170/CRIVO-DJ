@@ -181,6 +181,13 @@ function Get-ODTSoundCloudTrackMetadata {
     return $result
 }
 
+function Assert-ODTDownloadTool {
+    # Ferramenta ausente na pasta Tools: mensagem clara, sem o caminho da pasta do usuário.
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Name)
+    if(Test-Path -LiteralPath $Path -PathType Leaf){return}
+    throw [IO.FileNotFoundException]::new("O $Name não está na pasta Tools do CRIVO DJ. Instale o CRIVO DJ pelo instalador (.msi) ou pelo pacote para Windows da versão, que já trazem os programas de download.")
+}
+
 function Start-ODTDownload {
     param(
         [Parameter(Mandatory)][string]$Url,
@@ -196,13 +203,15 @@ function Start-ODTDownload {
         [string]$InitialThumbnail=''
     )
     if($Url -notmatch '^(https?://|ytsearch\d*:)' ){throw 'O link ou consulta de busca nao e valido.'}
-    if(-not(Test-Path -LiteralPath $EnginePath -PathType Leaf)){throw "Motor de download nao encontrado: $EnginePath"}
+    Assert-ODTDownloadTool -Path $EnginePath -Name 'motor de download (yt-dlp)'
     $pending=$OutputRoot;[IO.Directory]::CreateDirectory($pending)|Out-Null
     $logRoot=Join-Path (Get-AppDataRoot) 'DownloadLogs';[IO.Directory]::CreateDirectory($logRoot)|Out-Null;$id=Get-Date -Format 'yyyyMMdd-HHmmssfff';$stdout=Join-Path $logRoot "$id.out.log";$stderr=Join-Path $logRoot "$id.err.log"
     $arguments=New-Object Collections.Generic.List[string]
     $outputTemplate='%(uploader)s - %(title)s.%(ext)s'
     if($InitialTitle -and $InitialSource){$outputTemplate="$InitialSource - $InitialTitle.%(ext)s"}
-    foreach($value in @('--newline','--progress','--no-color','--windows-filenames','--no-playlist','--embed-metadata','--embed-thumbnail','--convert-thumbnails','jpg','--print','before_dl:ODT_META|%(title)s|%(uploader)s|%(duration_string)s|%(thumbnail)s','--print','after_move:ODT_FILE|%(filepath)s','-P',$pending,'-o',$outputTemplate)){$arguments.Add((ConvertTo-ProcessArgument $value))}
+    # --encoding utf-8: sem ele, no Windows o yt-dlp escreve a saída (e o caminho do ODT_FILE) na página
+    # de código do console (cp1252), e a leitura em UTF-8 estraga pastas e nomes com acento.
+    foreach($value in @('--encoding','utf-8','--newline','--progress','--no-color','--windows-filenames','--no-playlist','--embed-metadata','--embed-thumbnail','--convert-thumbnails','jpg','--print','before_dl:ODT_META|%(title)s|%(uploader)s|%(duration_string)s|%(thumbnail)s','--print','after_move:ODT_FILE|%(filepath)s','-P',$pending,'-o',$outputTemplate)){$arguments.Add((ConvertTo-ProcessArgument $value))}
     if($FFmpegPath){$ffmpeg=if(Test-Path -LiteralPath $FFmpegPath -PathType Leaf){Split-Path -Parent $FFmpegPath}else{$FFmpegPath};$arguments.Add((ConvertTo-ProcessArgument '--ffmpeg-location'));$arguments.Add((ConvertTo-ProcessArgument $ffmpeg))}
     # O yt-dlp interpreta 0 como VBR de alta qualidade (normalmente ~245-260 kbps).
     # Um valor explícito como 320K solicita bitrate constante e mantém o rótulo da UI fiel ao arquivo gerado.
@@ -223,7 +232,7 @@ function Start-ODTSpotifyResolver {
         [ValidateSet('Original','128','192','256','320')][string]$Quality='320'
     )
     $Url=ConvertTo-ODTSpotifyCanonicalUrl -Url $Url
-    if(-not(Test-Path -LiteralPath $EnginePath -PathType Leaf)){throw "Resolvedor Spotify nao encontrado: $EnginePath"}
+    Assert-ODTDownloadTool -Path $EnginePath -Name 'leitor de playlists do Spotify (spotDL)'
     [IO.Directory]::CreateDirectory($OutputRoot)|Out-Null
     $logRoot=Join-Path (Get-AppDataRoot) 'DownloadLogs';[IO.Directory]::CreateDirectory($logRoot)|Out-Null
     $id=Get-Date -Format 'yyyyMMdd-HHmmssfff';$stdout=Join-Path $logRoot "$id.spotify.out.log";$stderr=Join-Path $logRoot "$id.spotify.err.log";$saveFile=Join-Path $logRoot "$id.spotdl"
@@ -248,8 +257,8 @@ function Start-ODTSpotifySourceResolver {
         [string]$Thumbnail=''
     )
     $SpotifyUrl=ConvertTo-ODTSpotifyCanonicalUrl -Url $SpotifyUrl
-    if(-not(Test-Path -LiteralPath $SpotifyEnginePath -PathType Leaf)){throw "Resolvedor Spotify não encontrado: $SpotifyEnginePath"}
-    if(-not(Test-Path -LiteralPath $DownloadEnginePath -PathType Leaf)){throw "Motor de download não encontrado: $DownloadEnginePath"}
+    Assert-ODTDownloadTool -Path $SpotifyEnginePath -Name 'leitor de playlists do Spotify (spotDL)'
+    Assert-ODTDownloadTool -Path $DownloadEnginePath -Name 'motor de download (yt-dlp)'
     $logRoot=Join-Path (Get-AppDataRoot) 'DownloadLogs';[IO.Directory]::CreateDirectory($logRoot)|Out-Null
     $id=Get-Date -Format 'yyyyMMdd-HHmmssfff';$stdout=Join-Path $logRoot "$id.spotify-source.out.log";$stderr=Join-Path $logRoot "$id.spotify-source.err.log"
     $arguments=New-Object Collections.Generic.List[string]
@@ -292,7 +301,7 @@ function Complete-ODTSpotifySourceResolver {
 
 function Start-ODTPlaylistResolver {
     param([Parameter(Mandatory)][string]$Url,[Parameter(Mandatory)][string]$OutputRoot,[Parameter(Mandatory)][string]$EnginePath,[ValidateSet('Original','128','192','256','320')][string]$Quality='320',[switch]$SingleTrack)
-    if(-not(Test-Path -LiteralPath $EnginePath -PathType Leaf)){throw "Motor de playlist nao encontrado: $EnginePath"}
+    Assert-ODTDownloadTool -Path $EnginePath -Name 'motor de playlists (yt-dlp)'
     $logRoot=Join-Path (Get-AppDataRoot) 'DownloadLogs';[IO.Directory]::CreateDirectory($logRoot)|Out-Null;$id=Get-Date -Format 'yyyyMMdd-HHmmssfff';$stdout=Join-Path $logRoot "$id.playlist.out.log";$stderr=Join-Path $logRoot "$id.playlist.err.log"
     $resolverUrl=ConvertTo-ODTPlaylistResolverUrl -Url $Url
     $arguments=New-Object Collections.Generic.List[string];foreach($value in @('--flat-playlist','--dump-single-json','--no-warnings','--skip-download')){$arguments.Add((ConvertTo-ProcessArgument $value))};if($SingleTrack){$arguments.Add((ConvertTo-ProcessArgument '--no-playlist'))}
@@ -416,9 +425,12 @@ function Get-ODTDownloadProgress {
         $Download.FinishedAt=Get-Date
         $exitCode=[int]$Download.Process.ExitCode
         $Download|Add-Member NoteProperty AllowExistingFile ([bool]($text -match '(?i)has already been downloaded|already exists|já (?:foi )?baixad')) -Force
-        $existing=$null
+        $existing=$null;$matchedByName=$false
         if($Download.PSObject.Properties['FinalPath'] -and $Download.FinalPath){$existing=Confirm-ODTDownloadedFile -Download $Download -File $Download.FinalPath}
-        if(-not$existing){$existing=Find-DownloadedTrackFile -Download $Download}
+        # Sem o caminho confirmado pelo yt-dlp, o arquivo é procurado pelo título: FileMatchedByName avisa
+        # quem usa o resultado que o arquivo é provável, não certo.
+        if(-not$existing){$existing=Find-DownloadedTrackFile -Download $Download;$matchedByName=[bool]$existing}
+        $Download|Add-Member NoteProperty FileMatchedByName $matchedByName -Force
         if($existing){
             Set-ODTDownloadedMetadata -Download $Download -File $existing
             $Download.Status='Concluido';$progress='100%';$progressValue=100
