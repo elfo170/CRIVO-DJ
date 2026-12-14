@@ -53,9 +53,15 @@ foreach($downloadContract in @(
 }
 if(-not$source.Contains('terminou, mas nem tudo foi conclu')){throw 'A organizacao precisa diferenciar sucesso completo de resultado com erros.'}
 
-# A aba PESQUISAS vem logo depois do KIT DE FERRAMENTAS USB, sem mudar o índice das abas existentes.
-$mainHeaders=@([regex]::Matches($xamlSource,'<TabItem Header="([^"]+)"') | ForEach-Object {$_.Groups[1].Value} | Where-Object {$_ -in @('BAIXAR','ORGANIZAR','AUDITORIA','KIT DE FERRAMENTAS USB','PESQUISAS')})
-if(($mainHeaders -join '|') -ne 'BAIXAR|ORGANIZAR|AUDITORIA|KIT DE FERRAMENTAS USB|PESQUISAS'){throw "Ordem das abas principais inválida: $($mainHeaders -join '|')"}
+# A aba PESQUISAS vem primeiro; o app abre na BAIXAR e o codigo acha cada aba pelo x:Name, nunca pela posicao.
+$mainHeaders=@([regex]::Matches($xamlSource,'<TabItem\b[^>]*\bHeader="([^"]+)"') | ForEach-Object {$_.Groups[1].Value} | Where-Object {$_ -in @('BAIXAR','ORGANIZAR','AUDITORIA','KIT DE FERRAMENTAS USB','PESQUISAS')})
+if(($mainHeaders -join '|') -cne 'PESQUISAS|BAIXAR|ORGANIZAR|AUDITORIA|KIT DE FERRAMENTAS USB'){throw "Ordem das abas principais invalida: $($mainHeaders -join '|')"}
+foreach($tabContract in @('<TabItem x:Name="CurationTab" Header="PESQUISAS">','<TabItem x:Name="DownloadTab" Header="BAIXAR" IsSelected="True">','<TabItem x:Name="OrganizeTab" Header="ORGANIZAR">','<TabItem x:Name="AuditTab" Header="AUDITORIA">','<TabItem x:Name="ToolkitTab" Header="KIT DE FERRAMENTAS USB">')){
+    if(-not$xamlSource.Contains($tabContract)){throw "Aba principal sem nome ou aba inicial errada: $tabContract"}
+}
+if(@([regex]::Matches($xamlSource,'<TabItem\b[^>]*\bIsSelected=')).Count -ne 1 -or $xamlSource -match '<TabControl x:Name="MainTabs"[^>]*SelectedIndex'){throw 'Somente a aba BAIXAR pode vir selecionada ao abrir o app.'}
+if(-not$source.Contains("'MainTabs','CurationTab','DownloadTab','OrganizeTab','AuditTab','ToolkitTab'")){throw 'As abas principais precisam ser carregadas pelo nome.'}
+if($source.Contains('MainTabs.SelectedIndex')){throw 'Use a referencia da aba ($MainTabs.SelectedItem / Test-MainTabSelected), nunca o indice fixo de $MainTabs.SelectedIndex.'}
 foreach($curationContract in @('Show-CrivoConfirm -Message "Esquecer a curadoria importada?','function Show-CurationLoadWarning','ConvertTo-NormalizedSoundCloudUrl -Url $url',"-SecondaryText 'ESCOLHER OUTRO' -TertiaryText 'CANCELAR' -ReturnChoice",'$script:CurationSearchTimer.Interval=[TimeSpan]::FromMilliseconds(300)','$window.Add_Closing({Stop-CurationLinkJob})','Clear-CurationLinkResolverLeftovers')){
     if(-not$source.Contains($curationContract)){throw "Contrato da aba Pesquisas ausente: $curationContract"}
 }
