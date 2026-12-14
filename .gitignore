@@ -47,3 +47,7 @@ lib/Chromaprint/*.exe
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Arquivos de planejamento
+analise-integracao.md
+planejamento-mvp.md
