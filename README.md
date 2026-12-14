@@ -28,8 +28,29 @@ Extraia o ZIP inteiro e abra `CRIVO DJ.exe`. O aplicativo não possui instalador
 
 O repositório guarda o código-fonte, testes e documentação. O pacote pronto para uso fica anexado à [Release v0.9.9](https://github.com/manelz0rd2/CRIVO-DJ/releases/tag/v0.9.9).
 
-## Do download da música ao Rekordbox
+## Da pesquisa e download da música ao Rekordbox
 
+### Integração com o [CuePoint](https://github.com/elfo170/cuepoint) (Pesquisa Musical e Curadoria por [Maci](https://github.com/elfo170))
+
+O CRIVO DJ pode partir das suas pesquisas musicais feitas no CuePoint. Em vez de copiar links à mão, você importa o backup do CuePoint e leva as faixas aprovadas direto para o download e para a playlist.
+
+A integração é opcional. Sem backup do CuePoint, todo o restante do CRIVO DJ funciona normalmente.
+
+### Como funciona
+
+1. **Importar o backup.** Na aba PESQUISAS, importe o arquivo de backup do CuePoint (formato `cuepoint-backup`, versão 1). A importação é somente leitura: o CRIVO guarda uma cópia própria dos dados e nunca altera o backup original nem a biblioteca da extensão.
+2. **Revisar as pesquisas.** Cada pesquisa aparece com suas categorias e a decisão tomada em cada faixa. As faixas mostram o status de aquisição: **não adquirida**, **adquirida**, **ausente** (o arquivo sumiu, por exemplo com o HD desconectado) ou **revisar** (o vínculo tem pouca confiança).
+3. **Vincular a arquivos locais.** O CRIVO relaciona cada faixa aos arquivos que você já tem. Se um arquivo for movido ou renomeado, ele tenta reencontrá-lo. Nada é apagado sozinho.
+4. **Baixar as aprovadas.** O botão **BAIXAR APROVADAS** envia à fila de BAIXAR somente as faixas aprovadas que ainda não foram adquiridas, não estão na fila e possuem link. Ao concluir cada download, o vínculo com o arquivo é registrado automaticamente.
+5. **Gerar playlists.** A partir de uma pesquisa ou categoria, o CRIVO gera uma playlist **M3U8** ou a envia ao **Rekordbox**, incluindo apenas faixas adquiridas com arquivo. Faixas faltantes ou a revisar não entram, e a prévia mostra o resultado antes da gravação.
+
+### Privacidade e segurança
+
+- Os dados do CuePoint ficam apenas no seu computador, na pasta de dados do CRIVO DJ.
+- Os registros do programa guardam somente contagens e identificadores, nunca títulos, links ou caminhos de arquivos.
+- O CuePoint é um projeto separado. O CRIVO DJ só lê o backup dele e não depende da extensão para funcionar.
+
+## Download
 Cole ou arraste o link de uma track ou playlist do YouTube, SoundCloud ou Spotify. Playlists são separadas em tracks na lista, com capa, título, artista, duração, progresso e resultado individual. Nada é baixado antes da confirmação.
 
 ![Lista de downloads do CRIVO DJ](docs/screenshots/01-baixar-tracks.png)
